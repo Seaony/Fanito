@@ -5,16 +5,14 @@ import SwiftUI
 struct GeneralSettings: View {
     @AppStorage(PreferenceKey.appLanguage) private var appLanguage = AppLanguage.english.rawValue
     @AppStorage(PreferenceKey.appearance) private var appearance = AppAppearance.system.rawValue
-    @AppStorage(PreferenceKey.samplingInterval) private var samplingInterval = 0.7
+    @AppStorage(PreferenceKey.samplingInterval) private var samplingInterval = 0.5
     @AppStorage(PreferenceKey.showDockIcon) private var showDockIcon = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginItemError: String?
 
     var body: some View {
         FanitoSettingsForm {
-            FanServiceSettingsSection()
-
-            FanitoFormSection(title: FanitoLocalization.string("Appearance and language")) {
+            FanitoFormSection(title: FanitoLocalization.string("Appearance")) {
                 FanitoSideRow(FanitoLocalization.string("Appearance")) {
                     FanitoMenuPicker(
                         title: FanitoLocalization.string("Appearance"),
@@ -40,23 +38,7 @@ struct GeneralSettings: View {
                 }
             }
 
-            FanitoFormSection(title: FanitoLocalization.string("Sampling and display")) {
-                FanitoSideRow(FanitoLocalization.string("Sampling interval")) {
-                    FanitoMenuPicker(
-                        title: FanitoLocalization.string("Sampling interval"),
-                        selection: $samplingInterval,
-                        options: [0.3, 0.7, 1.0, 2.0, 5.0].map { interval in
-                            let value = interval.rounded() == interval
-                                ? String(Int(interval)) : String(format: "%.1f", interval)
-                            return (interval, FanitoLocalization.format("%@ s", value))
-                        }
-                    )
-                }
-            } footer: {
-                Text(FanitoLocalization.string("Shorter intervals give smoother graphs and use slightly more CPU."))
-            }
-
-            FanitoFormSection(title: FanitoLocalization.string("Behavior")) {
+            FanitoFormSection(title: FanitoLocalization.string("Startup")) {
                 Toggle(
                     FanitoLocalization.string("Launch at login"),
                     isOn: Binding(get: { launchAtLogin }, set: updateLoginItem)
@@ -66,6 +48,22 @@ struct GeneralSettings: View {
                 if let loginItemError {
                     Text(loginItemError).foregroundStyle(FanitoSettingsTheme.error)
                 }
+            }
+
+            FanitoFormSection(title: FanitoLocalization.string("Data refresh")) {
+                FanitoSideRow(FanitoLocalization.string("Sampling interval")) {
+                    FanitoMenuPicker(
+                        title: FanitoLocalization.string("Sampling interval"),
+                        selection: $samplingInterval,
+                        options: [0.3, 0.5, 1.0, 2.0, 5.0].map { interval in
+                            let value = interval.rounded() == interval
+                                ? String(Int(interval)) : String(format: "%.1f", interval)
+                            return (interval, FanitoLocalization.format("%@ s", value))
+                        }
+                    )
+                }
+            } footer: {
+                Text(FanitoLocalization.string("Shorter intervals give smoother graphs and use slightly more CPU."))
             }
         }
     }

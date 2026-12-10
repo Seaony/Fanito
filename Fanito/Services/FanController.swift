@@ -999,7 +999,7 @@ final class FanController: ObservableObject {
     /// 经滞后和步长限制得到目标，变化够大才下发。
     private func stepCurve(for id: CoolingPresetID) {
         let now = ProcessInfo.processInfo.systemUptime
-        // 采样可能比评估更密（面板打开时 0.7 秒），只按评估节奏走
+        // 采样可能比评估更密（面板打开时 0.5 秒），只按评估节奏走
         guard now - lastCurveStepUptime >= FanCurveControlTarget.stepInterval - 0.1, !writeInFlight else {
             recomputeTargets()
             return

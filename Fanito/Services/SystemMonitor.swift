@@ -64,7 +64,7 @@ final class SystemMonitor: ObservableObject {
         let power: Double?
     }
 
-    init(samplingInterval: TimeInterval = 0.7) {
+    init(samplingInterval: TimeInterval = 0.5) {
         self.samplingInterval = samplingInterval
         // 重启后接着画上次的温度图，缺的那段图上断开
         thermalHistory = Self.loadThermalHistory()
@@ -84,10 +84,13 @@ final class SystemMonitor: ObservableObject {
             .sink { [weak self] _ in self?.refresh() }
     }
 
+    /// 面板或设置开着时都按快节奏采样：面板的图表、设置里的「现在」读数和菜单栏预览都要实时
+    private var isLive: Bool { isPanelVisible || isSettingsOpen }
+
     /// The menu bar label only needs a coarse tick; the fast interval is for the
-    /// open panel's charts.
+    /// open panel's charts and the settings window.
     private var activeInterval: TimeInterval {
-        isPanelVisible ? samplingInterval : max(samplingInterval, 2)
+        isLive ? samplingInterval : max(samplingInterval, 2)
     }
 
     func setPanelVisible(_ isVisible: Bool) {
@@ -96,21 +99,27 @@ final class SystemMonitor: ObservableObject {
             isPanelVisible = isVisible
             updateShowsLiveData()
         }
-        start()
-        // The forced refresh has to land after the sampler knows the panel is up,
-        // otherwise it still runs the idle intervals for that first pass.
-        Task { [sampler] in
-            await sampler.setPanelVisible(isVisible)
-            if isVisible {
-                refresh(forceSlowMetrics: true)
-            }
-        }
+        applyLiveness(opening: isVisible)
     }
 
     func setSettingsOpen(_ isOpen: Bool) {
         guard isSettingsOpen != isOpen else { return }
         isSettingsOpen = isOpen
         Self.withoutAnimation { updateShowsLiveData() }
+        applyLiveness(opening: isOpen)
+    }
+
+    private func applyLiveness(opening: Bool) {
+        start()
+        let live = isLive
+        // The forced refresh has to land after the sampler knows the panel or settings
+        // window is up, otherwise it still runs the idle intervals for that first pass.
+        Task { [sampler] in
+            await sampler.setPanelVisible(live)
+            if opening {
+                refresh(forceSlowMetrics: true)
+            }
+        }
     }
 
     private func updateShowsLiveData() {

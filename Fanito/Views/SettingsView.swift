@@ -2,17 +2,16 @@ import AppKit
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, fans, menuBar, modules, alerts, about
+    case fans, display, alerts, general, about
 
     var id: String { rawValue }
 
     var title: String {
         let key: String = switch self {
-        case .general: "General"
         case .fans: "Fans"
-        case .menuBar: "Menu Bar"
-        case .modules: "Modules"
+        case .display: "Display"
         case .alerts: "Alerts"
+        case .general: "General"
         case .about: "About"
         }
         return FanitoLocalization.string(key)
@@ -20,18 +19,17 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
-        case .general: "gearshape"
         case .fans: "fan"
-        case .menuBar: "menubar.rectangle"
-        case .modules: "square.grid.2x2"
+        case .display: "macwindow"
         case .alerts: "bell"
+        case .general: "gearshape"
         case .about: "info.circle"
         }
     }
 }
 
 struct SettingsView: View {
-    @State private var section: SettingsSection = .general
+    @State private var section: SettingsSection = .fans
     @AppStorage(PreferenceKey.appLanguage) private var appLanguage = AppLanguage.english.rawValue
 
     var body: some View {
@@ -40,11 +38,10 @@ struct SettingsView: View {
                 FanitoSettingsScrollablePage {
                     Group {
                         switch item {
-                        case .general: GeneralSettings()
                         case .fans: FanSettings()
-                        case .menuBar: MenuBarSettings()
-                        case .modules: ModuleSettings()
+                        case .display: DisplaySettings()
                         case .alerts: AlertSettings()
+                        case .general: GeneralSettings()
                         case .about: AboutSettings()
                         }
                     }
@@ -54,7 +51,7 @@ struct SettingsView: View {
             }
         }
         .id(appLanguage)
-        .frame(width: 560)
+        .frame(width: 640)
         .fixedSize(horizontal: false, vertical: true)
         .background(FanitoSettingsTheme.background)
         .buttonStyle(FanitoFlatButtonStyle())

@@ -19,9 +19,10 @@ struct FanSectionHeader<Trailing: View>: View {
     }
 }
 
-/// 「<预设名>的温度曲线」：标题行、曲线图、控制点编辑行和底部说明。
+/// 预设编辑卡：标题行、读数、曲线图、控制点编辑行、温度来源和「放在面板里」，卡片下面是操作说明。
 struct FanCurveSection: View {
     let presetID: CoolingPresetID
+    let actions: FanPresetActions
     @EnvironmentObject private var fanController: FanController
     @AppStorage(PreferenceKey.temperatureAlertThreshold) private var alertThreshold = 80.0
     @AppStorage(PreferenceKey.notificationAlerts) private var notificationAlerts = false
@@ -40,15 +41,32 @@ struct FanCurveSection: View {
     private var isPinned: Bool { preset?.isPinned ?? false }
     private var pinnedIsFull: Bool { fanController.pinnedPresets.count >= FanController.maximumPinnedCount }
 
+    /// 温度提醒只比较 CPU 温度，且要开着通知横幅才会发，满足才画提醒区
+    private var alertCelsius: Double? {
+        notificationAlerts && (curve.sensor == .cpu || curve.sensor == .maxChip)
+            ? (alertThreshold == 0 ? 80 : alertThreshold) : nil
+    }
+
+    /// 曲线图只在提醒温度落在图内时画红区，说明跟着它走
+    private var showsAlertBand: Bool {
+        alertCelsius.map { $0 < FanCurveProfile.maximumCelsius } ?? false
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: FanitoSettingsSpace.sm) {
-            header
-            FanitoFormSection {
+        FanitoFormSection {
+            VStack(alignment: .leading, spacing: FanitoSettingsSpace.sm) {
+                header
                 chart
-                inspector
-                footer
-                if let error = fanController.lastError { errorRow(error) }
             }
+            inspector
+            FanitoSideRow(FanitoLocalization.string("Temperature source")) { sourcePicker }
+            pinToggle
+        } footer: {
+            Text(
+                FanitoLocalization.string(
+                    "Drag a control point to adjust it. Select one and use the arrow keys to fine-tune. 0% is the fan's minimum speed."
+                ) + (showsAlertBand ? " " + FanitoLocalization.string("The red area is the CPU temperature alert.") : "")
+            )
         }
         .onChange(of: presetID) { selectedPointID = nil }
     }
@@ -56,66 +74,97 @@ struct FanCurveSection: View {
     // MARK: - 标题行
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            FanSectionHeader(title: FanitoLocalization.format("%@ temperature curve", preset?.title ?? "")) {
-                EmptyView()
+        HStack(spacing: FanitoSettingsSpace.sm) {
+            if let preset {
+                Image(systemName: preset.systemImage)
+                    .font(.system(size: 14))
+                    .accessibilityHidden(true)
+                Text(preset.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                if preset.isRunning {
+                    HStack(spacing: 5) {
+                        Circle().fill(FanitoSettingsTheme.accent).frame(width: 6, height: 6)
+                        Text(FanitoLocalization.string("Running"))
+                    }
+                    .font(.system(size: 12))
+                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                    .padding(.leading, 2)
+                }
+                Text(FanPresetMarks.summary(preset))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                    .lineLimit(1)
+                    .padding(.leading, 2)
             }
-            HStack(spacing: FanitoSettingsSpace.sm) {
-                pinToggle
-                Spacer(minLength: FanitoSettingsSpace.sm)
-                sourcePicker
+            Spacer(minLength: FanitoSettingsSpace.sm)
+            Button(FanitoLocalization.string("Reset to Default")) {
+                fanController.resetToFactory(presetID)
             }
-            .padding(.horizontal, FanitoSettingsSpace.xs)
+            .buttonStyle(FanitoFlatButtonStyle())
+            .fixedSize()
+            .disabled(fanController.hasFactoryCurve(presetID))
+            if let preset, !preset.isBuiltIn { moreMenu(preset) }
         }
+        .foregroundStyle(FanitoSettingsTheme.primaryText)
+    }
+
+    /// 自定义预设的重命名、删除
+    private func moreMenu(_ preset: FanPreset) -> some View {
+        Menu {
+            Button(FanitoLocalization.string("Rename…")) { actions.rename(preset) }
+            Divider()
+            Button(FanitoLocalization.string("Delete…"), role: .destructive) { actions.delete(preset) }
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(FanitoFlatButtonStyle(compact: true))
+        .fixedSize()
+        .help(FanitoLocalization.string("More"))
+        .accessibilityLabel(FanitoLocalization.string("More"))
     }
 
     private var pinToggle: some View {
-            Toggle(
-                FanitoLocalization.string("Show in panel"),
-                isOn: Binding(
-                    get: { isPinned },
-                    set: { fanController.setPinned(presetID, $0) }
+        Toggle(
+            isOn: Binding(
+                get: { isPinned },
+                set: { fanController.setPinned(presetID, $0) }
+            )
+        ) {
+            FanitoSettingsRowLabel(
+                title: FanitoLocalization.string("Show in panel"),
+                detail: FanitoLocalization.format(
+                    "The panel holds up to %d presets, placed between Auto and Manual.",
+                    FanController.maximumPinnedCount
                 )
             )
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
-            .fanitoHoverHighlight(
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous),
-                isEnabled: isPinned || !pinnedIsFull,
-                outset: 3
-            )
-            .fanitoPointingHand(isPinned || !pinnedIsFull)
-            .disabled(!isPinned && pinnedIsFull)
-            .help(
-                !isPinned && pinnedIsFull
-                    ? FanitoLocalization.format(
-                        "The panel holds at most %d presets. Remove one first.", FanController.maximumPinnedCount
-                    )
-                    : ""
-            )
+        }
+        .disabled(!isPinned && pinnedIsFull)
+        .help(
+            !isPinned && pinnedIsFull
+                ? FanitoLocalization.format(
+                    "The panel holds at most %d presets. Remove one first.", FanController.maximumPinnedCount
+                )
+                : ""
+        )
     }
 
     private var sourcePicker: some View {
-        HStack(spacing: FanitoSettingsSpace.sm) {
-            Text(FanitoLocalization.string("Temperature source"))
-                .font(.system(size: 12))
-                .foregroundStyle(FanitoSettingsTheme.secondaryText)
-                .lineLimit(1)
-            FanitoMenuPicker(
-                title: FanitoLocalization.string("Temperature source"),
-                selection: Binding(
-                    get: { curve.sensor },
-                    set: { sensor in
-                        var next = curve
-                        next.sensor = sensor
-                        fanController.updateCurve(next, for: presetID)
-                    }
-                ),
-                options: FanCurveSensor.selectable(reading: fanController.temperatureReading, current: curve.sensor)
-                    .map { ($0, sensorTitle($0)) }
-            )
-            .fixedSize()
-        }
+        FanitoMenuPicker(
+            title: FanitoLocalization.string("Temperature source"),
+            selection: Binding(
+                get: { curve.sensor },
+                set: { sensor in
+                    var next = curve
+                    next.sensor = sensor
+                    fanController.updateCurve(next, for: presetID)
+                }
+            ),
+            options: FanCurveSensor.selectable(reading: fanController.temperatureReading, current: curve.sensor)
+                .map { ($0, sensorTitle($0)) }
+        )
         .fixedSize()
     }
 
@@ -139,19 +188,25 @@ struct FanCurveSection: View {
             ? Self.rpmText(fanController.targetRPMs)
             : now.flatMap { FanCurveEditing.rpmText(forPercent: $0.percent, fans: fanController.fans) }
         let reading: String? = now.map { now in
-            let base = FanitoLocalization.format("Now %d° → %d%%", Int(now.celsius.rounded()), Int(now.percent.rounded()))
+            // 温度向下取整，和提醒页的「现在」一致：79.8° 还没到 80° 的阈值
+            let base = FanitoLocalization.format("Now %d° → %d%%", Int(now.celsius.rounded(.down)), Int(now.percent.rounded()))
                 + (target.map { " · " + FanitoLocalization.format("Target %@", $0) } ?? "")
             return running ? base : FanitoLocalization.format("Estimated · %@", base)
         }
         return VStack(alignment: .leading, spacing: 2) {
             // 读数单独一行放在图上方，没有读数时也留着高度，避免版面跳动
-            Text(reading ?? " ")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(FanitoSettingsTheme.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.leading, 34)
-                .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
+            HStack(spacing: 6) {
+                if reading != nil {
+                    Circle().fill(FanitoSettingsTheme.accent).frame(width: 6, height: 6)
+                }
+                Text(reading ?? " ")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .padding(.leading, 34)
+            .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
             FanCurveCanvas(
             curve: curve,
             selectedPointID: Binding(
@@ -159,9 +214,7 @@ struct FanCurveSection: View {
                 set: { selectedPointID = $0 }
             ),
             current: now.map { ($0.celsius, $0.percent) },
-            // 温度提醒只比较 CPU 温度，且要开着通知横幅才会发，满足才画提醒区
-            alertCelsius: notificationAlerts && (curve.sensor == .cpu || curve.sensor == .maxChip)
-                ? (alertThreshold == 0 ? 80 : alertThreshold) : nil,
+            alertCelsius: alertCelsius,
             onChange: commit
             )
             .frame(height: 214)
@@ -190,22 +243,12 @@ struct FanCurveSection: View {
         if let index = selectedIndex {
             let point = points[index]
             let range = FanCurveEditing.celsiusRange(in: points, at: index)
-            VStack(alignment: .leading, spacing: FanitoSettingsSpace.sm) {
-                HStack(spacing: FanitoSettingsSpace.md) {
-                    Text(FanitoLocalization.format("Point %d of %d", index + 1, points.count))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(FanitoSettingsTheme.primaryText)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text(
-                        FanCurveEditing.rpmText(forPercent: point.percent, fans: fanController.fans)
-                            .map { FanitoLocalization.format("About %@", $0) } ?? "—"
-                    )
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
+            HStack(spacing: 14) {
+                Text(FanitoLocalization.format("Point %d of %d", index + 1, points.count))
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(FanitoSettingsTheme.primaryText)
                     .lineLimit(1)
-                }
-                HStack(spacing: 14) {
+                    .fixedSize()
                 stepper(
                     FanitoLocalization.string("Temp"),
                     value: Binding(
@@ -224,21 +267,30 @@ struct FanCurveSection: View {
                     range: 0...100,
                     text: "\(Int(point.percent.rounded()))%", width: 36
                 )
+                Text(
+                    FanCurveEditing.rpmText(forPercent: point.percent, fans: fanController.fans)
+                        .map { FanitoLocalization.format("About %@", $0) } ?? "—"
+                )
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
-                Button(action: { addPoint(after: point) }) {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(FanitoFlatButtonStyle(compact: true))
-                .disabled(curve.insertingPoint(after: point.id) == nil)
-                .help(FanitoLocalization.string("Add a control point after this one"))
-                .accessibilityLabel(FanitoLocalization.string("Add a control point after this one"))
-                Button(action: { removePoint(point, index: index) }) {
-                    Image(systemName: "minus")
-                }
-                .buttonStyle(FanitoFlatButtonStyle(compact: true))
-                .disabled(curve.removingPoint(point.id) == nil)
-                .help(FanitoLocalization.string("Remove this control point"))
-                .accessibilityLabel(FanitoLocalization.string("Remove this control point"))
+                HStack(spacing: 6) {
+                    Button(action: { addPoint(after: point) }) {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(FanitoFlatButtonStyle(compact: true))
+                    .disabled(curve.insertingPoint(after: point.id) == nil)
+                    .help(FanitoLocalization.string("Add a control point after this one"))
+                    .accessibilityLabel(FanitoLocalization.string("Add a control point after this one"))
+                    Button(action: { removePoint(point, index: index) }) {
+                        Image(systemName: "minus")
+                    }
+                    .buttonStyle(FanitoFlatButtonStyle(compact: true))
+                    .disabled(curve.removingPoint(point.id) == nil)
+                    .help(FanitoLocalization.string("Remove this control point"))
+                    .accessibilityLabel(FanitoLocalization.string("Remove this control point"))
                 }
             }
         }
@@ -276,45 +328,5 @@ struct FanCurveSection: View {
         guard let next = curve.removingPoint(point.id) else { return }
         selectedPointID = points[index > 0 ? index - 1 : 1].id
         fanController.updateCurve(next, for: presetID)
-    }
-
-    // MARK: - 底部说明
-
-    private var footer: some View {
-        HStack(spacing: FanitoSettingsSpace.md) {
-            Text(FanitoLocalization.string(
-                "Drag a control point to adjust it. Select one and use the arrow keys to fine-tune. 0% is the fan's minimum speed."
-            ))
-            .font(.system(size: 12))
-            .foregroundStyle(FanitoSettingsTheme.secondaryText)
-            .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            Button(FanitoLocalization.string("Reset to Default")) {
-                fanController.resetToFactory(presetID)
-            }
-            .buttonStyle(FanitoFlatButtonStyle())
-            .fixedSize()
-            .disabled(fanController.hasFactoryCurve(presetID))
-        }
-    }
-}
-
-extension FanCurveSection {
-    /// 保存后下发失败的原因（含错误码），右键可拷贝、可关闭。
-    fileprivate func errorRow(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: FanitoSettingsSpace.sm) {
-            Text(message)
-                .font(.system(size: 12))
-                .foregroundStyle(FanitoSettingsTheme.error)
-                .fanitoCopyMenu(message)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            Button(action: { fanController.clearError() }) {
-                Image(systemName: "xmark")
-            }
-            .buttonStyle(FanitoFlatButtonStyle(compact: true))
-            .help(FanitoLocalization.string("Dismiss"))
-            .accessibilityLabel(FanitoLocalization.string("Dismiss"))
-        }
     }
 }

@@ -16,7 +16,7 @@ struct AboutSettings: View {
     }
 
     var body: some View {
-        VStack(spacing: FanitoSettingsSpace.lg) {
+        VStack(spacing: 0) {
             Image(nsImage: NSImage(named: "AppIcon") ?? NSApp.applicationIconImage)
                 .resizable()
                 .interpolation(.high)
@@ -24,18 +24,22 @@ struct AboutSettings: View {
                 .frame(width: 96, height: 96)
                 .clipShape(RoundedRectangle(cornerRadius: 96 * 185 / 824, style: .continuous))
                 .accessibilityHidden(true)
-            VStack(spacing: FanitoSettingsSpace.xs) {
-                Text("Fanito")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(FanitoSettingsTheme.primaryText)
-                Text(FanitoLocalization.string("Your Mac, at a glance."))
+            Text("Fanito")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(FanitoSettingsTheme.primaryText)
+                .padding(.top, FanitoSettingsSpace.lg)
+            Text(FanitoLocalization.string("Every spin, just right."))
+                .font(.system(size: 13))
+                .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                .padding(.top, FanitoSettingsSpace.xs)
+            VStack(spacing: 2) {
                 Text(FanitoLocalization.format("Version %@ · Build %@", version, build))
                     .monospacedDigit()
                 Text(FanitoSystemInfo.description(language: language))
             }
-            .font(.callout)
+            .font(.system(size: 12))
             .foregroundStyle(FanitoSettingsTheme.secondaryText)
-            .multilineTextAlignment(.center)
+            .padding(.top, FanitoSettingsSpace.md)
             HStack(spacing: FanitoSettingsSpace.sm) {
                 Button {
                     updates.checkForUpdates()
@@ -58,12 +62,18 @@ struct AboutSettings: View {
                 .buttonStyle(FanitoFlatButtonStyle())
             }
             .fixedSize()
-            if let exportError {
-                Text(exportError).foregroundStyle(FanitoSettingsTheme.error)
-            } else if let configurationError = updates.configurationError {
-                Text(FanitoLocalization.string(configurationError)).foregroundStyle(FanitoSettingsTheme.secondaryText)
+            .padding(.top, 24)
+            Group {
+                if let exportError {
+                    Text(exportError).foregroundStyle(FanitoSettingsTheme.error)
+                } else if let configurationError = updates.configurationError {
+                    Text(FanitoLocalization.string(configurationError)).foregroundStyle(FanitoSettingsTheme.secondaryText)
+                }
             }
+            .font(.system(size: 12))
+            .padding(.top, FanitoSettingsSpace.md)
         }
+        .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, FanitoSettingsSpace.xl)
         .padding(.vertical, FanitoSettingsSpace.section)

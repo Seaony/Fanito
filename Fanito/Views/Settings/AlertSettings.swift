@@ -1,7 +1,9 @@
 import SwiftUI
 import UserNotifications
 
+/// 「提醒」页：先开通知，再设四项阈值。阈值只在开着通知横幅时生效，关着时整块置灰。
 struct AlertSettings: View {
+    @EnvironmentObject private var monitor: SystemMonitor
     @AppStorage(PreferenceKey.cpuAlertThreshold) private var cpuThreshold = 85.0
     @AppStorage(PreferenceKey.memoryAlertThreshold) private var memoryThreshold = 90.0
     @AppStorage(PreferenceKey.diskAlertThreshold) private var diskThreshold = 90.0
@@ -13,22 +15,13 @@ struct AlertSettings: View {
 
     var body: some View {
         FanitoSettingsForm {
-            FanitoFormSection(title: FanitoLocalization.string("Thresholds")) {
-                thresholdRow("CPU load", hint: "sustained over 30s", color: FanitoPalette.pink, value: $cpuThreshold)
-                thresholdRow("Memory used", color: FanitoPalette.blue, value: $memoryThreshold)
-                thresholdRow("CPU temperature", unit: "°C", color: FanitoPalette.orange, value: $temperatureThreshold)
-                thresholdRow("Disk space used", hint: "boot volume", color: FanitoPalette.yellow, value: $diskThreshold)
-            } footer: {
-                if !notificationAlerts {
-                    Text(FanitoLocalization.string("Turn on the notification banner below for these limits to alert you."))
+            FanitoFormSection(title: FanitoLocalization.string("Notifications")) {
+                Toggle(isOn: Binding(get: { notificationAlerts }, set: updateNotifications)) {
+                    FanitoSettingsRowLabel(
+                        title: FanitoLocalization.string("Notification banner"),
+                        detail: FanitoLocalization.string("Uses a system notification when a reading stays at or above its threshold below for 30 seconds")
+                    )
                 }
-            }
-
-            FanitoFormSection(title: FanitoLocalization.string("Delivery")) {
-                Toggle(
-                    FanitoLocalization.string("Notification banner"),
-                    isOn: Binding(get: { notificationAlerts }, set: updateNotifications)
-                )
                 Toggle(FanitoLocalization.string("Play sound"), isOn: $alertSounds)
                     .disabled(!notificationAlerts)
                 Toggle(FanitoLocalization.string("Repeat every 5 min"), isOn: $repeatAlerts)
@@ -39,89 +32,103 @@ struct AlertSettings: View {
                         .foregroundStyle(FanitoSettingsTheme.error)
                 }
             }
+
+            VStack(alignment: .leading, spacing: FanitoSettingsSpace.sm) {
+                FanSectionHeader(title: FanitoLocalization.string("Thresholds")) { EmptyView() }
+                thresholdGrid
+                if let footnote {
+                    Text(footnote)
+                        .font(.system(size: 12))
+                        .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, FanitoSettingsSpace.xs)
+                }
+            }
         }
         .fanitoAnimation(value: notificationError)
+        .fanitoAnimation(value: notificationAlerts)
     }
 
-    private func thresholdRow(
+    /// 曲线图只画低于 100°C 的提醒线，设到 100°C 时不再说会标出来
+    private var footnote: String? {
+        if !notificationAlerts {
+            return FanitoLocalization.string("Turn on the notification banner above for these thresholds to take effect.")
+        }
+        guard temperatureThreshold < FanCurveProfile.maximumCelsius else { return nil }
+        return FanitoLocalization.string(
+            "Fan curves whose temperature source includes the CPU also mark the CPU temperature threshold."
+        )
+    }
+
+    // MARK: - 阈值四宫格
+
+    /// 「现在」用的读数和提醒实际比较的值一致（见 AlertMonitor）
+    private var thresholdGrid: some View {
+        let snapshot = monitor.snapshot
+        let rootVolume = snapshot.volumes.first { $0.mountPath == "/" }
+        return VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                thresholdCell("CPU load", now: snapshot.cpu.total, value: $cpuThreshold)
+                divider
+                thresholdCell("Memory used", now: snapshot.memory.usedPercent, value: $memoryThreshold)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            FanitoSeparator()
+            HStack(spacing: 0) {
+                thresholdCell(
+                    "CPU temperature", unit: "°C", now: snapshot.power.cpuTemperatureCelsius, value: $temperatureThreshold
+                )
+                divider
+                thresholdCell("Disk space used", hint: "boot volume", now: rootVolume?.usedPercent, value: $diskThreshold)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .fanitoCard(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .opacity(notificationAlerts ? 1 : 0.45)
+        .disabled(!notificationAlerts)
+    }
+
+    private var divider: some View {
+        Rectangle().fill(FanitoSettingsTheme.border).frame(width: 0.5)
+    }
+
+    /// 一格：左边名字和现在的读数，右边大数字加上下箭头（20–100，步长 5）
+    private func thresholdCell(
         _ title: String,
         hint: String? = nil,
         unit: String = "%",
-        color: Color,
+        now: Double?,
         value: Binding<Double>
     ) -> some View {
-        VStack(spacing: 8) {
-            FanitoSideRow {
-                Text("\(Int(value.wrappedValue))\(unit)")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(color)
-                    .monospacedDigit()
-                    .fanitoNumericTransition(value.wrappedValue)
-            } label: {
-                if let hint {
-                    FanitoSettingsRowLabel(
-                        title: FanitoLocalization.string(title),
-                        detail: FanitoLocalization.string(hint)
-                    )
-                } else {
-                    Text(FanitoLocalization.string(title))
-                }
+        // 向下取整：89.8% 还没到 90% 的阈值，不显示成 90%
+        let nowText = FanitoLocalization.format("Now %@", now.map { "\(Int($0.rounded(.down)))\(unit)" } ?? "—")
+        let detail = [hint.map { FanitoLocalization.string($0) }, nowText].compactMap { $0 }.joined(separator: " · ")
+        let valueText = "\(Int(value.wrappedValue))\(unit)"
+        return HStack(spacing: FanitoSettingsSpace.md) {
+            VStack(alignment: .leading, spacing: FanitoSettingsSpace.xs) {
+                Text(FanitoLocalization.string(title))
+                    .font(.system(size: 13))
+                    .foregroundStyle(FanitoSettingsTheme.primaryText)
+                Text(detail)
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
-
-            HStack(alignment: .center, spacing: 10) {
-                thresholdButton("−", accessibilityLabel: "Decrease threshold") {
-                    value.wrappedValue = max(20, value.wrappedValue - 5)
-                }
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(FanitoPalette.track)
-                        Capsule()
-                            .fill(color)
-                            .frame(width: proxy.size.width * value.wrappedValue / 100)
-                    }
-                    // 加大拖动范围，不挤压细进度条。
-                    .overlay {
-                        Color.clear
-                            .frame(height: 22)
-                            .contentShape(Rectangle())
-                            .fanitoHoverHighlight(in: RoundedRectangle(cornerRadius: 6, style: .continuous), outset: 3)
-                            .fanitoPointingHand()
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { drag in
-                                        let fraction = min(max(drag.location.x / max(1, proxy.size.width), 0), 1)
-                                        let steps = (fraction * 100 / 5).rounded()
-                                        value.wrappedValue = min(100, max(20, steps * 5))
-                                    }
-                            )
-                    }
-                }
-                .frame(height: 6)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(FanitoLocalization.string(title))
-                .accessibilityValue("\(Int(value.wrappedValue))\(unit)")
-                .accessibilityAdjustableAction { direction in
-                    switch direction {
-                    case .increment: value.wrappedValue = min(100, value.wrappedValue + 5)
-                    case .decrement: value.wrappedValue = max(20, value.wrappedValue - 5)
-                    @unknown default: break
-                    }
-                }
-                thresholdButton("+", accessibilityLabel: "Increase threshold") {
-                    value.wrappedValue = min(100, value.wrappedValue + 5)
-                }
-            }
+            Spacer(minLength: 0)
+            Text(valueText)
+                .font(.system(size: 24, weight: .semibold).monospacedDigit())
+                .foregroundStyle(FanitoSettingsTheme.primaryText)
+                .fanitoNumericTransition(value.wrappedValue)
+            Stepper(FanitoLocalization.string(title), value: value, in: 20...100, step: 5)
+                .labelsHidden()
+                .fixedSize()
+                .fanitoHoverHighlight(in: RoundedRectangle(cornerRadius: 6, style: .continuous), isEnabled: notificationAlerts, outset: 2)
+                .fanitoPointingHand(notificationAlerts)
+                .accessibilityValue(valueText)
         }
-    }
-
-    private func thresholdButton(
-        _ label: String,
-        accessibilityLabel: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) { Text(label) }
-            .buttonStyle(FanitoFlatButtonStyle(compact: true))
-            .accessibilityLabel(FanitoLocalization.string(accessibilityLabel))
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
     private func updateNotifications(_ isEnabled: Bool) {

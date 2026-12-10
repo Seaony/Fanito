@@ -1,18 +1,21 @@
 import SwiftUI
 
-/// 「预设」小节：每行 3 张的小卡，末尾是「+」小方块。
+/// 「预设」小节：每行 4 张文字小卡，末尾是「+」小方块。
 struct FanPresetSection: View {
     @Binding var editingID: CoolingPresetID
+    let actions: FanPresetActions
     @EnvironmentObject private var fanController: FanController
-    @State private var renaming: FanPreset?
-    @State private var renameText = ""
-    @State private var renameProblem: String?
-    @State private var deleting: FanPreset?
 
-    /// 每行 3 张预设，超出才换行。
+    private static let columns = 4
+    private static let newButtonWidth: CGFloat = 32
+    private static let spacing: CGFloat = 6
+
+    /// 每行 4 张预设，超出才换行。
     private var rows: [[FanPreset]] {
         let all = fanController.presets
-        return stride(from: 0, to: all.count, by: 3).map { Array(all[$0..<min($0 + 3, all.count)]) }
+        return stride(from: 0, to: all.count, by: Self.columns).map {
+            Array(all[$0..<min($0 + Self.columns, all.count)])
+        }
     }
 
     private func tile(_ preset: FanPreset) -> some View {
@@ -21,8 +24,8 @@ struct FanPresetSection: View {
         }
         .contextMenu {
             if !preset.isBuiltIn {
-                Button(FanitoLocalization.string("Rename…")) { beginRename(preset) }
-                Button(FanitoLocalization.string("Delete…"), role: .destructive) { deleting = preset }
+                Button(FanitoLocalization.string("Rename…")) { actions.rename(preset) }
+                Button(FanitoLocalization.string("Delete…"), role: .destructive) { actions.delete(preset) }
             }
         }
     }
@@ -30,22 +33,23 @@ struct FanPresetSection: View {
     /// 只有「+」的小方块，高度和卡片一致。
     private var newButton: some View {
         let full = customCount >= CustomPresetRules.maximumCount
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return Button {
             if let id = fanController.createPreset() { editingID = id }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(FanitoSettingsTheme.secondaryText)
-                .frame(width: 40, height: 48)
+                .frame(width: Self.newButtonWidth)
+                .frame(maxHeight: .infinity)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(
-                            FanitoSettingsTheme.primaryText.opacity(0.22),
-                            style: StrokeStyle(lineWidth: 1, dash: [4, 3])
-                        )
+                    shape.strokeBorder(
+                        FanitoSettingsTheme.primaryText.opacity(0.22),
+                        style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                    )
                 }
-                .fanitoHoverHighlight(in: RoundedRectangle(cornerRadius: 12, style: .continuous), isEnabled: !full)
-                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .fanitoHoverHighlight(in: shape, isEnabled: !full)
+                .contentShape(shape)
         }
         .buttonStyle(.plain)
         .fanitoPointingHand(!full)
@@ -61,70 +65,29 @@ struct FanPresetSection: View {
     private var customCount: Int { fanController.presets.filter { !$0.isBuiltIn }.count }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: FanitoSettingsSpace.sm) {
-            FanSectionHeader(title: FanitoLocalization.string("Presets")) { EmptyView() }
-            VStack(spacing: 8) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                    let isLast = rowIndex == rows.count - 1
-                    HStack(alignment: .top, spacing: 8) {
-                        ForEach(0..<3, id: \.self) { column in
-                            if column < row.count {
-                                tile(row[column])
-                            } else if isLast && column == row.count {
-                                newButton.frame(maxWidth: .infinity, alignment: .leading)
-                            } else {
-                                Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
-                            }
+        VStack(spacing: Self.spacing) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                let isLast = rowIndex == rows.count - 1
+                HStack(alignment: .top, spacing: Self.spacing) {
+                    ForEach(0..<Self.columns, id: \.self) { column in
+                        if column < row.count {
+                            tile(row[column])
+                        } else if isLast && column == row.count {
+                            newButton.frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
                         }
-                        // 满 3 张时「新建」放在这一行末尾的小方格里
-                        if isLast && row.count == 3 { newButton } else { Color.clear.frame(width: 40, height: 1) }
+                    }
+                    // 满 4 张时「新建」放在这一行末尾的小方格里
+                    if isLast && row.count == Self.columns {
+                        newButton
+                    } else {
+                        Color.clear.frame(width: Self.newButtonWidth, height: 1)
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            Text(FanitoLocalization.format(
-                "Click a preset to edit its curve below. The panel holds up to %d presets, placed between Auto and Manual.",
-                FanController.maximumPinnedCount
-            ))
-            .font(.system(size: 12))
-            .foregroundStyle(FanitoSettingsTheme.secondaryText)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, FanitoSettingsSpace.xs)
         }
-        .alert(
-            FanitoLocalization.string("Rename preset"),
-            isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
-            presenting: renaming
-        ) { preset in
-            TextField(FanitoLocalization.string("Name"), text: $renameText)
-            Button(FanitoLocalization.string("Rename")) { commitRename(preset) }
-            Button(FanitoLocalization.string("Cancel"), role: .cancel) {}
-        } message: { _ in
-            if let renameProblem { Text(renameProblem) }
-        }
-        .confirmationDialog(
-            FanitoLocalization.format("Delete “%@”?", deleting?.title ?? ""),
-            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-            titleVisibility: .visible,
-            presenting: deleting
-        ) { preset in
-            Button(FanitoLocalization.string("Delete"), role: .destructive) { fanController.deletePreset(preset.id) }
-            Button(FanitoLocalization.string("Cancel"), role: .cancel) {}
-        } message: { _ in
-            Text(FanitoLocalization.string("The preset and its curve will be removed."))
-        }
-    }
-
-    private func beginRename(_ preset: FanPreset) {
-        renameText = preset.title
-        renameProblem = nil
-        renaming = preset
-    }
-
-    private func commitRename(_ preset: FanPreset) {
-        guard let problem = fanController.renamePreset(preset.id, to: renameText) else { return }
-        // 名字不合规：带着原因重新弹出
-        renameProblem = problem.message
-        DispatchQueue.main.async { renaming = preset }
     }
 }
 
@@ -134,51 +97,44 @@ private struct FanPresetTile: View {
     let isEditing: Bool
     let action: () -> Void
 
+    /// 13pt 名字一行的高度
+    private static let firstLineHeight: CGFloat = 16
+
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
+                // 名字放不下时折成两行（如英文 Strong Cooling），图标和标记对齐第一行
+                HStack(alignment: .top, spacing: 6) {
                     Image(systemName: preset.systemImage)
                         .font(.system(size: 12))
                         .foregroundStyle(isEditing ? FanitoSettingsTheme.primaryText : FanitoSettingsTheme.secondaryText)
+                        .frame(height: Self.firstLineHeight)
                     Text(preset.title)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(FanitoSettingsTheme.primaryText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .lineLimit(2)
                         .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    if preset.isRunning {
-                        Circle().fill(FanitoSettingsTheme.accent).frame(width: 6, height: 6)
-                            .help(FanitoLocalization.string("Running"))
-                    }
-                    if preset.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(FanitoSettingsTheme.secondaryText)
-                            .help(FanitoLocalization.string("Shown in the panel"))
-                    }
+                    FanPresetMarks(preset: preset)
+                        .frame(height: Self.firstLineHeight)
                 }
-                Text(FanitoLocalization.format(
-                    "Max %d%% · from %d°",
-                    Int(preset.curve.peakPercent.rounded()),
-                    Int((preset.curve.startCelsius ?? FanCurveProfile.minimumCelsius).rounded())
-                ))
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(FanitoSettingsTheme.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                Text(FanPresetMarks.summary(preset))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-            // 正在编辑：更深的描边
-            .fanitoCard(
-                in: shape,
-                stroke: isEditing ? FanitoSettingsTheme.primaryText.opacity(0.55) : FanitoSettingsTheme.border,
-                lineWidth: isEditing ? 1.5 : 0.5
-            )
+            .padding(.vertical, 10)
+            // 同一排小卡一样高
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            // 正在编辑：换成控件底色，不加描边
+            .background(isEditing ? FanitoSettingsTheme.controlFill : FanitoSettingsTheme.surface, in: shape)
+            .overlay {
+                if !isEditing { shape.strokeBorder(FanitoSettingsTheme.border, lineWidth: 0.5) }
+            }
             .fanitoHoverHighlight(in: shape, onTop: true)
             .contentShape(shape)
         }
@@ -190,6 +146,35 @@ private struct FanPresetTile: View {
             [preset.isRunning ? FanitoLocalization.string("Running") : nil,
              preset.isPinned ? FanitoLocalization.string("Shown in the panel") : nil]
                 .compactMap { $0 }.joined(separator: ", ")
+        )
+    }
+}
+
+/// 运行中的绿点和放进面板的图钉，小卡和编辑卡标题共用。
+struct FanPresetMarks: View {
+    let preset: FanPreset
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if preset.isRunning {
+                Circle().fill(FanitoSettingsTheme.accent).frame(width: 6, height: 6)
+                    .help(FanitoLocalization.string("Running"))
+            }
+            if preset.isPinned {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                    .help(FanitoLocalization.string("Shown in the panel"))
+            }
+        }
+    }
+
+    /// 「最高 85% · 40° 起转」
+    static func summary(_ preset: FanPreset) -> String {
+        FanitoLocalization.format(
+            "Max %d%% · from %d°",
+            Int(preset.curve.peakPercent.rounded()),
+            Int((preset.curve.startCelsius ?? FanCurveProfile.minimumCelsius).rounded())
         )
     }
 }

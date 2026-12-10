@@ -56,7 +56,7 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
     func registerSettingsWindow(_ window: NSWindow) {
         guard settingsWindow !== window else { return }
         if let settingsWindow {
-            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: settingsWindow)
+            NotificationCenter.default.removeObserver(self, name: nil, object: settingsWindow)
         }
         settingsWindow = window
         focusSettingsIfReady()
@@ -66,6 +66,16 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsWillClose), name: NSWindow.willCloseNotification, object: window
         )
+        // 和面板一样：是当前窗口或没被完全挡住才算开着；隐藏、最小化、被挡住时回到慢采样
+        for name in [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+        ] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(settingsVisibilityChanged), name: name, object: window
+            )
+        }
     }
 
     func openSettings() {
@@ -91,6 +101,11 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
         isOpeningSettings = false
     }
 
+    @objc private func settingsVisibilityChanged(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        monitor?.setSettingsOpen(window.isKeyWindow || window.occlusionState.contains(.visible))
+    }
+
     @objc private func settingsWillClose() {
         monitor?.setSettingsOpen(false)
         isOpeningSettings = false
@@ -109,7 +124,7 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
         case .light: NSApp.appearance = NSAppearance(named: .aqua)
         case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
-        let interval = defaults.object(forKey: PreferenceKey.samplingInterval) as? Double ?? 0.7
+        let interval = defaults.object(forKey: PreferenceKey.samplingInterval) as? Double ?? 0.5
         monitor?.setSamplingInterval(interval)
         settingsWindow?.title = FanitoLocalization.string("Settings")
         restoreActivationPolicy(settingsVisible: settingsWindow?.isVisible == true)

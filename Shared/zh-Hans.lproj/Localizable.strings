@@ -16,9 +16,7 @@
 "Location" = "位置";
 "Settings" = "设置";
 "General" = "通用";
-"Menu Bar" = "菜单栏";
 "Alerts" = "提醒";
-"Modules" = "模块";
 "About" = "关于";
 
 "Refresh" = "刷新";
@@ -41,19 +39,14 @@
 "Light mode follows the same palette with inverted surfaces." = "浅色模式沿用相同配色，并反转界面明暗。";
 "Sampling interval" = "采样间隔";
 "Shorter intervals give smoother graphs and use slightly more CPU." = "更短的间隔可让图表更平滑，但会略微增加 CPU 占用。";
-"Behavior" = "行为";
 "Launch at login" = "登录时启动";
 "Start Fanito when you log in" = "登录 macOS 时启动 Fanito";
 "Threshold alerts" = "阈值提醒";
 "Notify when a limit below is crossed" = "指标超过下方阈值时通知";
 "Show Dock icon" = "显示 Dock 图标";
 "Off keeps Fanito menu-bar only" = "关闭后 Fanito 仅显示在菜单栏";
-"Preview" = "预览";
-"Items in menu bar" = "菜单栏项目";
 "Display style" = "显示方式";
-"Value" = "数值";
 "Graph + value" = "图表 + 数值";
-"Summary cards" = "概览卡片";
 
 "Enabled" = "已启用";
 "Disabled" = "已停用";
@@ -61,16 +54,13 @@
 "Applications" = "应用";
 
 "Thresholds" = "阈值";
-"Turn on the notification banner below for these limits to alert you." = "开启下方通知横幅后，指标超过这些阈值时会提醒你。";
 "CPU load" = "CPU 负载";
 "Memory used" = "内存用量";
 "CPU temperature" = "CPU 温度";
 "Disk space used" = "磁盘空间用量";
-"sustained over 30s" = "持续超过 30 秒";
 "physical memory" = "物理内存";
 "die sensor" = "芯片传感器";
 "boot volume" = "启动卷";
-"Delivery" = "通知方式";
 "Notification banner" = "通知横幅";
 "Show a macOS notification" = "显示 macOS 通知";
 "Play sound" = "播放声音";
@@ -244,17 +234,12 @@
 "Scale: 0–100°C. Yellow from %@°C; red from %@°C." = "量程：0–100°C。%@°C 起显示黄色，%@°C 起显示红色。";
 
 "Settings…" = "设置…";
-"Appearance and language" = "外观与语言";
-"Sampling and display" = "采样与显示";
 "Follow system" = "跟随系统";
 "%@ s" = "%@ 秒";
 "Version" = "版本";
 "Updates" = "更新";
 "Diagnostics" = "诊断";
-"Decrease threshold" = "降低阈值";
-"Increase threshold" = "提高阈值";
 "Temp" = "温度";
-"Your Mac, at a glance." = "点一下菜单栏，看清这台 Mac 的状态。";
 "Version %@ · Build %@" = "版本 %@ · 构建 %@";
 "15 minutes" = "15 分钟";
 "Service recommended" = "建议维修";
@@ -312,7 +297,6 @@
 "macOS adjusts on its own; fans may stop when it is cool" = "macOS 自己调节，温度低时风扇会停转";
 "Applying…" = "正在应用…";
 "Adjusting by %@ at %@" = "按 %@ %@ 调节";
-"%@ temperature curve" = "%@的温度曲线";
 "%d control points" = "%d 个控制点";
 "%d fans can be controlled. " = "%d 个风扇可控。";
 "About %@" = "约 %@";
@@ -328,7 +312,6 @@
 "Delete…" = "删除…";
 "Delete “%@”?" = "删除“%@”？";
 "Draggable temperature curve" = "可拖动的温度曲线";
-"Hand back to macOS immediately" = "立即交还 macOS";
 "Install" = "安装";
 "Install it so Fanito can set fan speeds." = "安装后，Fanito 才能调节风扇转速。";
 "Keep manual mode for" = "手动模式保持";
@@ -337,7 +320,6 @@
 "New preset" = "新建预设";
 "Now %d° → %d%%" = "现在 %d° → %d%%";
 "Point %d of %d" = "控制点 %d / %d";
-"Presets" = "预设";
 "Raise fan speed" = "提高转速";
 "Raise temperature" = "提高温度";
 "Remove this control point" = "删掉这个控制点";
@@ -357,12 +339,10 @@
 "Uninstall…" = "卸载…";
 "Uninstall the control service?" = "卸载控制服务？";
 "When Fanito launches" = "启动 Fanito 时";
-"When Fanito quits, the Mac sleeps or a write fails" = "退出 Fanito、睡眠或写入失败时";
 "When Fanito quits, the Mac sleeps or a write fails, fans go back to macOS immediately." = "退出 Fanito、睡眠或写入失败时，风扇会立即交还 macOS。";
 "When time is up, fans go back to macOS control" = "到时风扇交还 macOS 自己调节";
 "You can create up to %d custom presets" = "最多可以新建 %d 个自定义预设";
 "The panel holds at most %d presets. Remove one first." = "面板里最多放 %d 个预设，请先取消一个。";
-"Click a preset to edit its curve below. The panel holds up to %d presets, placed between Auto and Manual." = "点一个预设，在下面编辑它的曲线。面板里最多放 %d 个预设，排在“自动”和“手动”之间。";
 "Drag a control point to adjust it. Select one and use the arrow keys to fine-tune. 0% is the fan's minimum speed." = "拖动控制点调整，选中后可以用方向键微调。0% 是风扇的最低转速。";
 "Fans go back to macOS, and Fanito can't set their speed until you install the service again." = "风扇会交还 macOS；重新安装服务前，Fanito 无法调节转速。";
 "%@ %@ (%@ %d)" = "%@%@（%@ %d）";
@@ -395,8 +375,6 @@
 "Handing back to macOS…" = "正在交还 macOS…";
 "Waiting for temperature readings" = "等待温度读数";
 "Estimated · %@" = "预估 · %@";
-"Control service installed · %d fans detected" = "控制服务已安装 · 检测到 %d 个风扇";
-"No fans were detected on this Mac. " = "没有检测到风扇。";
 "The speed range of fan %@ is unknown, so the fans can't all be controlled." = "读不到风扇 %@ 的转速范围，没法同时控制所有风扇。";
 "Your choice will start automatically once the service is ready." = "服务就绪后会自动按你选的模式开始。";
 "no reply in time" = "等不到回复";
@@ -436,3 +414,25 @@
 "Fan speed" = "转速";
 "Show" = "显示内容";
 "The fan icon spins with the real fan speed and stays still when the fans stop." = "风扇图标按实际转速转动，风扇停转时也停下。";
+
+"Control service" = "控制服务";
+"Data refresh" = "数据刷新";
+"Display" = "显示";
+"Every spin, just right." = "让每一转，都恰到好处。";
+"Installed" = "已安装";
+"Installed · %d fans detected" = "已安装 · 检测到 %d 个风扇";
+"Menu bar" = "菜单栏";
+"More" = "更多";
+"No fans were detected on this Mac." = "没有检测到风扇。";
+"Notifications" = "通知";
+"Now %@" = "现在 %@";
+"Panel blocks" = "面板里的系统区块";
+"Same order as the panel. Drag blocks in the panel to rearrange them." = "排列和面板一致，在面板里拖动区块可以换位置。";
+"Showing %d of %d" = "显示 %d / %d 个";
+"Startup" = "启动";
+"The panel holds up to %d presets, placed between Auto and Manual." = "面板最多放 %d 个预设，排在「自动」和「手动」之间";
+"The red area is the CPU temperature alert." = "红色区域是 CPU 温度提醒阈值。";
+"Turn on the notification banner above for these thresholds to take effect." = "打开上面的通知横幅后，这些阈值才会生效。";
+"With several fans" = "多个风扇时显示";
+"Uses a system notification when a reading stays at or above its threshold below for 30 seconds" = "指标持续 30 秒达到或超过下面的阈值时，用系统通知提醒你";
+"Fan curves whose temperature source includes the CPU also mark the CPU temperature threshold." = "温度来源包含 CPU 的风扇曲线上，也会标出 CPU 温度阈值。";

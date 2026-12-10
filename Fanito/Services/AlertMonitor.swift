@@ -3,7 +3,7 @@ import UserNotifications
 
 @MainActor
 final class AlertMonitor {
-    /// A single 0.7s sample over the line is noise — a build, a page load — and
+    /// A single 0.5s sample over the line is noise — a build, a page load — and
     /// alerting on it turns every burst into a banner. The limit has to hold for
     /// this long before it counts.
     private static let sustainInterval: TimeInterval = 30
@@ -103,7 +103,8 @@ final class AlertMonitor {
         content.title = title
         content.body = FanitoLocalization.format(
             "Now at %@%@; the configured threshold is %@%@.",
-            String(Int(value.rounded())),
+            // 向下取整，和设置里的「现在」一致
+            String(Int(value.rounded(.down))),
             unit,
             String(Int(threshold.rounded())),
             unit
