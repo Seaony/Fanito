@@ -29,7 +29,7 @@ When your Mac gets slow, hot or loud, the answer is spread across several places
 Fanito puts all of it in one panel under its menu bar icon:
 
 - **See everything at once**: host, CPU, memory, GPU, network, storage and processes, plus battery, temperature, fan speed and power draw. Each is a card with a live chart; hover a chart for exact values.
-- **Arrange it your way**: drag cards to reorder them, resize them, and hide the ones you don't need.
+- **Arrange it your way**: drag cards to reorder them and hide the ones you don't need.
 - **Keep key numbers in the menu bar**: pick any of CPU, memory, network, disk, battery and temperature, shown as numbers, small charts or both.
 - **Hear about it when something runs hot**: set limits for CPU load, memory, disk space and CPU temperature, and get a notification, with an optional sound.
 
@@ -49,7 +49,7 @@ It's for you if you want to know what your Mac is doing without opening several 
 
 ### Lives in the menu bar
 
-No Dock icon unless you turn it on. The panel opens under the menu bar icon and can be zoomed as a whole. Light and dark appearance, English and Simplified Chinese, launch at login and in-app updates.
+No Dock icon unless you turn it on. The panel opens under the menu bar icon. Light and dark appearance, English and Simplified Chinese, launch at login and in-app updates.
 
 ### Light on your Mac
 

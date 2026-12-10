@@ -223,8 +223,6 @@
 "Current network download and upload rates." = "当前网络下载和上传速率。";
 "Current battery charge level. “No Battery” is shown on desktop Macs." = "当前电池电量；桌面 Mac 会显示“无电池”。";
 "Interactive history chart" = "可交互历史图表";
-"Drag to change card width" = "拖动以调整卡片宽度";
-"Drag to change card height" = "拖动以调整卡片高度";
 
 "Unified %@" = "统一内存 %@";
 "%@ unified memory" = "%@ 统一内存";
