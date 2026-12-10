@@ -23,7 +23,7 @@ func draw(_ image: NSImage, _ x: CGFloat, _ y: CGFloat, _ scale: CGFloat, dark: 
 }
 
 let runner = CommandLine.arguments[1]
-let input = URL(fileURLWithPath: "Monitto/Assets.xcassets/Runners/\(runner)")
+let input = URL(fileURLWithPath: "Fanito/Assets.xcassets/Runners/\(runner)")
 let entries = try FileManager.default.contentsOfDirectory(at: input, includingPropertiesForKeys: nil)
 let frames = entries.filter { $0.pathExtension == "imageset" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     .map { NSImage(contentsOf: $0.appendingPathComponent("frame.svg"))! }
@@ -58,7 +58,7 @@ let canvas = NSImage(size: size, flipped: false) { bounds in
     draw(frames.first!, 72 + frameWidth * 2, 8, 2)
     return true
 }
-let output = URL(fileURLWithPath: "/tmp/monitto-runner-preview")
+let output = URL(fileURLWithPath: "/tmp/fanito-runner-preview")
 try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
 let bitmap = NSBitmapImageRep(data: canvas.tiffRepresentation!)!
 try bitmap.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("\(runner).png"))

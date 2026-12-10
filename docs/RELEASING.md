@@ -1,8 +1,8 @@
-# Monitto 发布说明
+# Fanito 发布说明
 
-Monitto 用 Sparkle 做应用内更新，更新文件放在 GitHub Releases。发布版本用 Developer ID 签名并经过 Apple 公证，用户下载后可以直接打开。
+Fanito 用 Sparkle 做应用内更新，更新文件放在 GitHub Releases。发布版本用 Developer ID 签名并经过 Apple 公证，用户下载后可以直接打开。
 
-发版用所有 App 共用的脚本 `~/.agents/skills/mac-release/scripts/mac-release`（全局技能 `mac-release`，用法和失败重跑见它的 `SKILL.md`）。Monitto 自己的差异写在 `scripts/release-config.sh`：用 `scripts/dmg/` 的配置打 DMG，用 `scripts/validate-release.sh` 检查产物。脚本依次：
+发版用所有 App 共用的脚本 `~/.agents/skills/mac-release/scripts/mac-release`（全局技能 `mac-release`，用法和失败重跑见它的 `SKILL.md`）。Fanito 自己的差异写在 `scripts/release-config.sh`：用 `scripts/dmg/` 的配置打 DMG，用 `scripts/validate-release.sh` 检查产物。脚本依次：
 
 1. 检查分支、工作区、远端同步、GitHub 登录、签名证书、公证凭据、Sparkle 密钥和版本是否已发布。
 2. 按上一个正式 Release 的 `appcast.xml` 把 build number 加 1。
@@ -14,7 +14,7 @@ Monitto 用 Sparkle 做应用内更新，更新文件放在 GitHub Releases。�
 应用固定读取以下更新源：
 
 ```text
-https://github.com/Seaony/Monitto/releases/latest/download/appcast.xml
+https://github.com/Seaony/Fanito/releases/latest/download/appcast.xml
 ```
 
 ## 首次准备
@@ -74,11 +74,11 @@ DMG 的外观由 `scripts/dmg/` 决定：
 swift scripts/dmg/render-background.swift scripts/dmg FD6A2C
 ```
 
-不发版、只看效果时，可以拿任意一个构建好的 `Monitto.app` 打一个预览：
+不发版、只看效果时，可以拿任意一个构建好的 `Fanito.app` 打一个预览：
 
 ```bash
-dmgbuild -s scripts/dmg/dmg-settings.py -D app=DerivedData/Build/Products/Debug/Monitto.app Monitto /tmp/Monitto-preview.dmg
-open /tmp/Monitto-preview.dmg
+dmgbuild -s scripts/dmg/dmg-settings.py -D app=DerivedData/Build/Products/Debug/Fanito.app Fanito /tmp/Fanito-preview.dmg
+open /tmp/Fanito-preview.dmg
 ```
 
 ## 发布新版本
@@ -102,19 +102,19 @@ RELEASE_NOTE="……" ~/.agents/skills/mac-release/scripts/mac-release 1.0.0
 本地产物和日志保存在 `build/releases/v<版本号>/`：
 
 ```text
-Monitto-1.0.0.zip
-Monitto-1.0.0.dmg
+Fanito-1.0.0.zip
+Fanito-1.0.0.dmg
 appcast.xml
 notes.md
 release.log
-stage/Monitto.app
+stage/Fanito.app
 ```
 
 需要单独复查时：
 
 ```bash
 scripts/validate-release.sh \
-  build/releases/v1.0.0/stage/Monitto.app \
+  build/releases/v1.0.0/stage/Fanito.app \
   build/releases/v1.0.0/appcast.xml
 ```
 

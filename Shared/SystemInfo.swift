@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-enum MonittoSystemInfo {
+enum FanitoSystemInfo {
     nonisolated static var versionNumber: String {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         let base = "\(version.majorVersion).\(version.minorVersion)"
@@ -16,19 +16,19 @@ enum MonittoSystemInfo {
         return String(cString: bytes)
     }()
 
-    nonisolated static func versionDescription(language: AppLanguage = MonittoLocalization.currentLanguage) -> String {
+    nonisolated static func versionDescription(language: AppLanguage = FanitoLocalization.currentLanguage) -> String {
         String(
-            format: MonittoLocalization.string("macOS %@ (%@)", language: language),
+            format: FanitoLocalization.string("macOS %@ (%@)", language: language),
             locale: language.locale,
             versionNumber, buildNumber
         )
     }
 
-    nonisolated static func description(language: AppLanguage = MonittoLocalization.currentLanguage) -> String {
+    nonisolated static func description(language: AppLanguage = FanitoLocalization.currentLanguage) -> String {
 #if arch(arm64)
-        let architecture = MonittoLocalization.string("Apple silicon", language: language)
+        let architecture = FanitoLocalization.string("Apple silicon", language: language)
 #else
-        let architecture = MonittoLocalization.string("Intel", language: language)
+        let architecture = FanitoLocalization.string("Intel", language: language)
 #endif
         return "\(architecture) · \(versionDescription(language: language))"
     }

@@ -1,6 +1,6 @@
 import Foundation
 
-enum MonittoByteFormatting {
+enum FanitoByteFormatting {
     nonisolated static func string(_ value: Int64, style: ByteCountFormatStyle.Style, locale: Locale) -> String {
         value.formatted(
             .byteCount(style: style, allowedUnits: .all.subtracting(.bytes), spellsOutZero: false)

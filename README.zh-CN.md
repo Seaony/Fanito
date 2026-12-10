@@ -1,8 +1,8 @@
 <div align="center">
 
-<a href="https://github.com/Seaony/Monitto/releases/latest"><img src="docs/assets/icon-512.png" width="112" alt="Monitto"></a>
+<a href="https://github.com/Seaony/Fanito/releases/latest"><img src="docs/assets/icon-512.png" width="112" alt="Fanito"></a>
 
-# Monitto
+# Fanito
 
 ### 点一下菜单栏，看清这台 Mac 的状态。
 
@@ -12,11 +12,11 @@
 
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?logo=apple&logoColor=white) ![Swift 5](https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white) ![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-0A84FF?logo=swift&logoColor=white)
 
-**[下载](https://github.com/Seaony/Monitto/releases/latest)** &nbsp;·&nbsp; **[发版说明](docs/RELEASING.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
+**[下载](https://github.com/Seaony/Fanito/releases/latest)** &nbsp;·&nbsp; **[发版说明](docs/RELEASING.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
 <br>
 
-<img src="docs/assets/promo/monitto-hero.png" width="900" alt="Monitto 的面板在菜单栏图标下展开，显示 CPU、内存、GPU、网络、存储、进程、电池和温度">
+<img src="docs/assets/promo/fanito-hero.png" width="900" alt="Fanito 的面板在菜单栏图标下展开，显示 CPU、内存、GPU、网络、存储、进程、电池和温度">
 
 </div>
 
@@ -26,7 +26,7 @@
 
 Mac 变慢、发烫、风扇响的时候，原因散在好几个地方：CPU 和内存在活动监视器里，电池在系统设置里，温度和风扇转速哪里都看不到。
 
-Monitto 把这些都放进菜单栏图标下的一个面板：
+Fanito 把这些都放进菜单栏图标下的一个面板：
 
 - **一眼看全**：主机、CPU、内存、GPU、网络、存储、进程，以及电池、温度、风扇转速和功耗，每项一张带实时图表的卡片，鼠标停在图表上能看到具体数值。
 - **自己排**：卡片可以拖动排序、调整大小，不看的可以关掉。
@@ -37,11 +37,11 @@ Monitto 把这些都放进菜单栏图标下的一个面板：
 
 ## 快速开始
 
-**1 · 安装。** 从 **[最新版本](https://github.com/Seaony/Monitto/releases/latest)** 下载 DMG，打开后把 `Monitto.app` 拖进「应用程序」。
+**1 · 安装。** 从 **[最新版本](https://github.com/Seaony/Fanito/releases/latest)** 下载 DMG，打开后把 `Fanito.app` 拖进「应用程序」。
 
-<sub>安装包同时支持 Apple 芯片和 Intel 芯片，需要 macOS 15 或更新版本。Monitto 通过 Sparkle 从 GitHub Releases 自动更新。</sub>
+<sub>安装包同时支持 Apple 芯片和 Intel 芯片，需要 macOS 15 或更新版本。Fanito 通过 Sparkle 从 GitHub Releases 自动更新。</sub>
 
-**2 · 打开面板。** 点菜单栏里的 Monitto 图标。鼠标停在图表或数值上能看到它的含义，按 **⌘R** 立即刷新。
+**2 · 打开面板。** 点菜单栏里的 Fanito 图标。鼠标停在图表或数值上能看到它的含义，按 **⌘R** 立即刷新。
 
 **3 · 按需设置。** 点面板底部的 **设置 ⌘,**，选外观和语言、菜单栏项目、提醒上限和首页显示哪些卡片。
 
@@ -61,20 +61,20 @@ Monitto 把这些都放进菜单栏图标下的一个面板：
 
 ## 隐私
 
-- 所有数据都在本机读取，不会上传。Monitto 不需要账号，也没有统计。
-- 只有检查更新时会联网，访问 Monitto 的 GitHub Releases；检查失败也不影响监控。
-- 设置存在 macOS 的偏好设置里。Monitto 写入的文件只有你自己导出的诊断报告。
+- 所有数据都在本机读取，不会上传。Fanito 不需要账号，也没有统计。
+- 只有检查更新时会联网，访问 Fanito 的 GitHub Releases；检查失败也不影响监控。
+- 设置存在 macOS 的偏好设置里。Fanito 写入的文件只有你自己导出的诊断报告。
 
 ## 从源码构建
 
 需要 Xcode 26.6。
 
 ```sh
-git clone https://github.com/Seaony/Monitto.git
-cd Monitto
-xcodebuild -project Monitto.xcodeproj -scheme Monitto -configuration Debug \
+git clone https://github.com/Seaony/Fanito.git
+cd Fanito
+xcodebuild -project Fanito.xcodeproj -scheme Fanito -configuration Debug \
   -derivedDataPath "$PWD/DerivedData" build
-open DerivedData/Build/Products/Debug/Monitto.app
+open DerivedData/Build/Products/Debug/Fanito.app
 ```
 
 发版流程见 [发版说明](docs/RELEASING.md)。

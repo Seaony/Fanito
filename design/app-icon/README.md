@@ -2,14 +2,27 @@
 
 ## 现在用的
 
-- App 图标：`第1批/L3-gauge-buddy.png`（会笑的仪表盘，橙到珊瑚红渐变底）。缩成 1024、转 sRGB 后存为 `正式资源/AppIcon-1024.png`，再生成全部尺寸放进 `Monitto/Assets.xcassets/AppIcon.appiconset`。
-- DMG 安装窗口背景按图标主色 `FD6A2C` 重新生成。
+- App 图标：风扇 logo「透色玻璃圈」，亮色、暗色各一张（1024、sRGB、满版不切圆角），原图在 `正式资源/AppIcon-light-1024.png` 和 `正式资源/AppIcon-dark-1024.png`。
+  - 画面：整张浅灰（暗色为午夜蓝）平底板，中间一个深色圆形开口，外圈是一道黑内环加一圈透出叶片颜色的半透明玻璃环；圆里是四片叶的风扇，配色依次为天蓝（左上）、湛蓝（右上）、蓝紫（右下）、珊瑚（左下），白色中心轴。
+- 工程用 Icon Composer 格式的 `Fanito/AppIcon.icon`：只有一个图层，默认外观用亮色图，深色外观（`image-name-specializations` 里的 `dark`）用暗色图，不开液态玻璃。macOS 26 以前的系统，由 Xcode 构建时从它自动生成普通图标。
+- 换图时两处一起换：`正式资源/` 里的原图和 `Fanito/AppIcon.icon/Assets/` 里的图。可以用 Icon Composer 自带的 `ictool` 先渲染检查亮、暗外观：
+
+```sh
+"/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool" Fanito/AppIcon.icon \
+  --export-image --output-file /tmp/fanito-dark.png --platform macOS --rendition Dark --width 1024 --height 1024 --scale 1
+```
+
+- DMG 卷图标默认取 `正式资源/AppIcon-light-1024.png`（见 `scripts/dmg/dmg-settings.py`）。
+- DMG 安装窗口背景还是按改名前旧图标的主色 `FD6A2C` 生成的，没有跟着新图标换。
 
 ## 抽卡记录
 
-每批的图和提示词（`prompts/`）都在对应目录里。
-
-- 第1批（20 张）：L3 中选。果冻、软陶、粗描边、轻 3D、渐变矢量、深色符号六种画法，主角围绕温度计、仪表、听诊器、风扇、心跳线。S3 第一版护士帽上有红十字，去掉后重画为 `S3-cat-stetho-v2.png`。
+- 第1批（改名前，20 张，图和提示词在 `第1批/`）：当时选了 L3（会笑的仪表盘，橙到珊瑚红渐变底），改名 Fanito 后已换掉。
+- Fanito logo（14 轮，候选没有进仓库）：
+  - 液态玻璃、风扇加小动物、拟人形象几轮都被否：元素多、不干净，风扇和动物揉在一起显得怪。
+  - 「macOS 工具图标质感」那轮的机箱风扇定下方向：冷暖配色、深夜蓝、带一点 3D。之后在这个风格里换造型，选中「厚边框小扇」。
+  - 金属拉丝、香槟、深橙这类写实质感被否，logo 不是风扇渲染图。
+  - 定稿前参考 iStat Menus 图标的结构：去掉外框和 3D 倒角，整张是平底板加圆形开口；又嫌太平，加了外圈厚度、叶片体积和微凸的中心轴，5 种外圈里选了「透色玻璃圈」。
 
 对比图不进仓库，需要时重新生成：
 

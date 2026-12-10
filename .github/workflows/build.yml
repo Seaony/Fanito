@@ -28,8 +28,8 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild \
-            -project Monitto.xcodeproj \
-            -scheme Monitto \
+            -project Fanito.xcodeproj \
+            -scheme Fanito \
             -configuration Debug \
             -destination 'platform=macOS' \
             CODE_SIGNING_ALLOWED=NO \

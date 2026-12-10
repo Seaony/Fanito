@@ -18,7 +18,7 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
 }
 
-enum MonittoLocalization {
+enum FanitoLocalization {
     nonisolated static let preferenceKey = "appLanguage"
 
     nonisolated static var currentLanguage: AppLanguage {

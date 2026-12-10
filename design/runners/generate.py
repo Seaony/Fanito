@@ -10,7 +10,7 @@ import sys
 sys.dont_write_bytecode = True
 
 RUNNERS = ("cat", "hamster", "penguin", "bunny")
-ASSETS = Path(__file__).resolve().parents[2] / "Monitto/Assets.xcassets/Runners"
+ASSETS = Path(__file__).resolve().parents[2] / "Fanito/Assets.xcassets/Runners"
 HEIGHT = 16
 FRAME_CONTENTS = {
     "images": [{"filename": "frame.svg", "idiom": "universal"}],
