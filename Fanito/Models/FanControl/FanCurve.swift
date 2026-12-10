@@ -1,0 +1,309 @@
+import Foundation
+
+/// 温度读数：曲线 X 轴的输入，由每次采样的快照换算而来。
+struct FanTemperatureReading: Equatable, Sendable {
+    var cpuCelsius: Double?
+    var gpuCelsius: Double?
+    var ssdCelsius: Double?
+    var batteryCelsius: Double?
+
+    nonisolated init(
+        cpuCelsius: Double? = nil,
+        gpuCelsius: Double? = nil,
+        ssdCelsius: Double? = nil,
+        batteryCelsius: Double? = nil
+    ) {
+        self.cpuCelsius = cpuCelsius
+        self.gpuCelsius = gpuCelsius
+        self.ssdCelsius = ssdCelsius
+        self.batteryCelsius = batteryCelsius
+    }
+
+    init(snapshot: SystemSnapshot) {
+        self.init(
+            cpuCelsius: snapshot.power.cpuTemperatureCelsius,
+            gpuCelsius: snapshot.power.gpuTemperatureCelsius,
+            ssdCelsius: snapshot.driveHealth.temperatureIsStale ? nil : snapshot.driveHealth.temperatureCelsius,
+            batteryCelsius: snapshot.power.batteryTemperatureCelsius
+        )
+    }
+}
+
+/// 智能调速曲线的温度来源。
+enum FanCurveSensor: String, Codable, CaseIterable, Identifiable, Sendable {
+    case maxChip
+    case cpu
+    case gpu
+    case ssd
+    case battery
+
+    var id: String { rawValue }
+
+    /// 曲线编辑器可选的来源：只列出现在有读数的；已选中的来源始终保留，
+    /// 它没有读数时界面可以用 `hasReading(in:)` 标成「无读数」。还没有任何读数时只去掉电池。
+    static func selectable(reading: FanTemperatureReading?, current: FanCurveSensor) -> [FanCurveSensor] {
+        allCases.filter { sensor in
+            if sensor == current { return true }
+            guard let reading else { return sensor != .battery }
+            return sensor.hasReading(in: reading)
+        }
+    }
+
+    /// 这个来源在这份读数里有没有温度。
+    func hasReading(in reading: FanTemperatureReading) -> Bool {
+        temperature(in: reading) != nil
+    }
+
+    var title: String {
+        switch self {
+        case .maxChip: FanitoLocalization.string("Higher of CPU and GPU")
+        case .cpu: FanitoLocalization.string("CPU only")
+        case .gpu: FanitoLocalization.string("GPU only")
+        case .ssd: FanitoLocalization.string("SSD")
+        case .battery: FanitoLocalization.string("Battery")
+        }
+    }
+
+    /// 该来源当前的温度；读不到就是 nil，不用别的来源顶替。
+    func temperature(in reading: FanTemperatureReading) -> Double? {
+        switch self {
+        case .maxChip: [reading.cpuCelsius, reading.gpuCelsius].compactMap { $0 }.max()
+        case .cpu: reading.cpuCelsius
+        case .gpu: reading.gpuCelsius
+        case .ssd: reading.ssdCelsius
+        case .battery: reading.batteryCelsius
+        }
+    }
+}
+
+/// 曲线上的一个控制点：温度 → 转速百分比。
+struct FanCurvePoint: Codable, Equatable, Identifiable, Sendable {
+    var id: UUID
+    /// 温度，摄氏度。
+    var celsius: Double
+    /// 转速百分比 0…100：0 是风扇最低转速，100 是最高转速。
+    var percent: Double
+
+    init(id: UUID = UUID(), celsius: Double, percent: Double) {
+        self.id = id
+        self.celsius = celsius
+        self.percent = percent
+    }
+}
+
+/// 可编辑的调速曲线，点之间用单调三次样条插值。
+struct FanCurveProfile: Codable, Equatable, Sendable {
+    static let minimumPercent = 0.0
+    static let maximumPercent = 100.0
+    static let minimumPointCount = 2
+    static let maximumPointCount = 8
+    static let minimumCelsius = 30.0
+    static let maximumCelsius = 100.0
+
+    var sensor: FanCurveSensor
+    var points: [FanCurvePoint]
+
+    init(sensor: FanCurveSensor, points: [FanCurvePoint]) {
+        self.sensor = sensor
+        self.points = points
+    }
+
+    /// 曲线上的最高转速百分比。
+    var peakPercent: Double {
+        points.map(\.percent).max() ?? 0
+    }
+
+    /// 第一个控制点的温度，即「几度起转」。
+    var startCelsius: Double? {
+        points.first?.celsius
+    }
+
+    /// 在 `id` 之后插入一个控制点，保持温度从低到高：后面还有点就取中点，
+    /// 否则在最后一点上方 5°。点不存在、已满或没有空位时返回 nil。
+    func insertingPoint(after id: UUID) -> FanCurveProfile? {
+        guard points.count < Self.maximumPointCount,
+              let index = points.firstIndex(where: { $0.id == id }) else {
+            return nil
+        }
+
+        let current = points[index]
+        let celsius: Double
+        let percent: Double
+        if let following = points.dropFirst(index + 1).first {
+            guard following.celsius - current.celsius > 1 else { return nil }
+            celsius = ((current.celsius + following.celsius) / 2).rounded()
+            percent = (current.percent + following.percent) / 2
+        } else {
+            guard current.celsius < Self.maximumCelsius else { return nil }
+            celsius = min(current.celsius + 5, Self.maximumCelsius)
+            percent = current.percent
+        }
+
+        var next = self
+        next.points.insert(FanCurvePoint(celsius: celsius, percent: percent), at: index + 1)
+        return next
+    }
+
+    /// 删掉一个控制点；点不存在或已到最少点数时返回 nil。
+    func removingPoint(_ id: UUID) -> FanCurveProfile? {
+        guard points.count > Self.minimumPointCount,
+              let index = points.firstIndex(where: { $0.id == id }) else {
+            return nil
+        }
+        var next = self
+        next.points.remove(at: index)
+        return next
+    }
+
+    /// 某个温度对应的转速百分比（0…100）。
+    func percent(at celsius: Double) -> Double {
+        TemperatureFanCurve(points: points.map {
+            TemperatureFanCurve.Point(celsius: $0.celsius, percent: $0.percent)
+        }).percent(at: celsius)
+    }
+
+    /// 把温度、百分比夹到允许范围，按温度排序，保证点数在 2…8 且温度严格递增。
+    func sanitized() -> FanCurveProfile {
+        var cleaned = points
+            .map { point in
+                FanCurvePoint(
+                    id: point.id,
+                    celsius: min(max(point.celsius.rounded(), Self.minimumCelsius), Self.maximumCelsius),
+                    percent: min(max(point.percent, Self.minimumPercent), Self.maximumPercent)
+                )
+            }
+            .sorted { $0.celsius < $1.celsius }
+
+        if cleaned.isEmpty {
+            cleaned = BuiltInCoolingPreset.balanced.factoryCurve.points
+        }
+
+        while cleaned.count < Self.minimumPointCount {
+            let last = cleaned[cleaned.count - 1]
+            cleaned.append(
+                FanCurvePoint(
+                    celsius: min(last.celsius + 5, Self.maximumCelsius),
+                    percent: min(last.percent + 10, Self.maximumPercent)
+                )
+            )
+        }
+        if cleaned.count > Self.maximumPointCount {
+            cleaned = Array(cleaned.prefix(Self.maximumPointCount))
+        }
+
+        for index in cleaned.indices.dropFirst() where cleaned[index].celsius <= cleaned[index - 1].celsius {
+            cleaned[index].celsius = min(cleaned[index - 1].celsius + 1, Self.maximumCelsius)
+        }
+        for index in cleaned.indices.dropLast().reversed() where cleaned[index].celsius >= cleaned[index + 1].celsius {
+            cleaned[index].celsius = max(cleaned[index + 1].celsius - 1, Self.minimumCelsius)
+        }
+
+        return FanCurveProfile(sensor: sensor, points: cleaned)
+    }
+
+    /// 控制点的 UUID 每次生成都不同，比较曲线形状时只看温度和百分比。
+    func hasSameShape(as other: FanCurveProfile) -> Bool {
+        guard sensor == other.sensor, points.count == other.points.count else { return false }
+        return zip(points, other.points).allSatisfy {
+            $0.celsius == $1.celsius && $0.percent == $1.percent
+        }
+    }
+}
+
+/// 单调三次样条：温度 → 转速百分比。
+struct TemperatureFanCurve {
+    struct Point {
+        let celsius: Double
+        let percent: Double
+    }
+
+    let points: [Point]
+
+    func percent(at celsius: Double) -> Double {
+        guard let first = points.first, let last = points.last else { return FanCurveProfile.maximumPercent }
+        if points.count == 1 { return first.percent }
+        if celsius <= first.celsius { return first.percent }
+        if celsius >= last.celsius { return last.percent }
+
+        let xs = points.map(\.celsius)
+        let ys = points.map(\.percent)
+        let slopes = Self.monotoneSlopes(x: xs, y: ys)
+
+        for index in 0..<(points.count - 1) {
+            let x0 = xs[index]
+            let x1 = xs[index + 1]
+            if celsius > x1 { continue }
+
+            let h = x1 - x0
+            guard h > 0 else { return ys[index + 1] }
+            let t = (celsius - x0) / h
+            let t2 = t * t
+            let t3 = t2 * t
+            let h00 = 2 * t3 - 3 * t2 + 1
+            let h10 = t3 - 2 * t2 + t
+            let h01 = -2 * t3 + 3 * t2
+            let h11 = t3 - t2
+            let value = h00 * ys[index]
+                + h10 * h * slopes[index]
+                + h01 * ys[index + 1]
+                + h11 * h * slopes[index + 1]
+            return min(max(value, FanCurveProfile.minimumPercent), FanCurveProfile.maximumPercent)
+        }
+        return last.percent
+    }
+
+    private static func monotoneSlopes(x: [Double], y: [Double]) -> [Double] {
+        let n = x.count
+        guard n >= 2 else { return Array(repeating: 0, count: max(n, 0)) }
+
+        var delta = [Double](repeating: 0, count: n - 1)
+        for i in 0..<(n - 1) {
+            let h = x[i + 1] - x[i]
+            delta[i] = h > 0 ? (y[i + 1] - y[i]) / h : 0
+        }
+
+        var m = [Double](repeating: 0, count: n)
+        m[0] = delta[0]
+        m[n - 1] = delta[n - 2]
+        if n > 2 {
+            for i in 1..<(n - 1) {
+                if delta[i - 1] == 0 || delta[i] == 0 || delta[i - 1].sign != delta[i].sign {
+                    m[i] = 0
+                } else {
+                    m[i] = (delta[i - 1] + delta[i]) / 2
+                }
+            }
+        }
+
+        for i in 0..<(n - 1) {
+            if abs(delta[i]) < 1e-12 {
+                m[i] = 0
+                m[i + 1] = 0
+                continue
+            }
+            let a = m[i] / delta[i]
+            let b = m[i + 1] / delta[i]
+            let s = a * a + b * b
+            if s > 9 {
+                let t = 3 / sqrt(s)
+                m[i] = t * a * delta[i]
+                m[i + 1] = t * b * delta[i]
+            }
+        }
+        return m
+    }
+}
+
+/// 百分比与转速互转：0% = 风扇最低转速，100% = 最高转速。
+enum FanRPMScale {
+    static func rpm(forPercent percent: Double, minimumRPM: Double, maximumRPM: Double) -> Double {
+        let clamped = min(max(percent, 0), 100)
+        return minimumRPM + (maximumRPM - minimumRPM) * clamped / 100
+    }
+
+    /// 最高转速不高于最低转速时返回 0。
+    static func percent(forRPM rpm: Double, minimumRPM: Double, maximumRPM: Double) -> Double {
+        guard maximumRPM > minimumRPM else { return 0 }
+        return min(max((rpm - minimumRPM) / (maximumRPM - minimumRPM) * 100, 0), 100)
+    }
+}

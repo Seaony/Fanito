@@ -14,6 +14,7 @@ struct FanitoApp: App {
     @Environment(\.openSettings) private var openSettings
     @StateObject private var monitor = SystemMonitor()
     @StateObject private var updates = UpdateController()
+    @StateObject private var fanController = FanController()
     @AppStorage(PreferenceKey.appLanguage) private var appLanguage = AppLanguage.english.rawValue
 
     var body: some Scene {
@@ -22,19 +23,24 @@ struct FanitoApp: App {
             ContentView(onOpenSettings: appDelegate.openSettings)
                 .environmentObject(monitor)
                 .environmentObject(updates)
+                .environmentObject(fanController)
                 .background(
                     MenuBarWindowPositioner { isVisible in
                         monitor.setPanelVisible(isVisible)
                     }
                 )
         } label: {
-            MenuBarStatusLabel(monitor: monitor)
+            // 菜单栏和风扇控制每次采样都要跟着走，面板关着也一样
+            MenuBarStatusLabel(monitor: monitor, feed: monitor.feed)
+                .onReceive(monitor.feed.$snapshot) { fanController.update(with: $0) }
+                .onReceive(monitor.$showsLiveData) { fanController.setShowsLiveData($0) }
         }
         .menuBarExtraStyle(.window)
         Settings {
             SettingsView()
                 .environmentObject(monitor)
                 .environmentObject(updates)
+                .environmentObject(fanController)
                 .background(SettingsWindowRegistration(appDelegate: appDelegate))
                 .containerBackground(FanitoSettingsTheme.background, for: .window)
         }
@@ -117,9 +123,9 @@ private final class MenuBarWindowPositioningView: NSView {
                 forName: NSWindow.didBecomeKeyNotification,
                 object: window,
                 queue: .main
-            ) { [weak self] _ in
-                guard let self else { return }
-                onVisibilityChange(true)
+            ) { [weak self] notification in
+                guard let self, let window = notification.object as? NSWindow else { return }
+                reportVisibility(of: window)
                 updateAnchorFromMenuBarClick()
                 captureAnchorIfNeeded()
                 restoreAnchoredOrigin()
@@ -130,8 +136,20 @@ private final class MenuBarWindowPositioningView: NSView {
                 forName: NSWindow.didResignKeyNotification,
                 object: window,
                 queue: .main
-            ) { [weak self] _ in
-                self?.onVisibilityChange(false)
+            ) { [weak self] notification in
+                guard let window = notification.object as? NSWindow else { return }
+                self?.reportVisibility(of: window)
+            }
+        )
+        // 面板显示了却没拿到焦点（比如别的 App 全屏时）也算开着，收起后窗口不在屏幕上才算关
+        observers.append(
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] notification in
+                guard let window = notification.object as? NSWindow else { return }
+                self?.reportVisibility(of: window)
             }
         )
         observers.append(
@@ -162,6 +180,10 @@ private final class MenuBarWindowPositioningView: NSView {
             captureAnchorIfNeeded()
             restoreAnchoredOrigin()
         }
+    }
+
+    private func reportVisibility(of window: NSWindow) {
+        onVisibilityChange(window.isKeyWindow || window.occlusionState.contains(.visible))
     }
 
     deinit {

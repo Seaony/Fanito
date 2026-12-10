@@ -84,7 +84,8 @@ struct AlertSettings: View {
                         Color.clear
                             .frame(height: 22)
                             .contentShape(Rectangle())
-                            .pointerStyle(.columnResize)
+                            .fanitoHoverHighlight(in: RoundedRectangle(cornerRadius: 6, style: .continuous), outset: 3)
+                            .fanitoPointingHand()
                             .gesture(
                                 DragGesture(minimumDistance: 0)
                                     .onChanged { drag in

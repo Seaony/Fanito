@@ -6,29 +6,24 @@ struct GeneralSettings: View {
     @AppStorage(PreferenceKey.appLanguage) private var appLanguage = AppLanguage.english.rawValue
     @AppStorage(PreferenceKey.appearance) private var appearance = AppAppearance.system.rawValue
     @AppStorage(PreferenceKey.samplingInterval) private var samplingInterval = 0.7
-    @AppStorage(PreferenceKey.windowZoom) private var windowZoom = 1.0
     @AppStorage(PreferenceKey.showDockIcon) private var showDockIcon = false
-    @AppStorage(PreferenceKey.compactMenuBar) private var compactMenuBar = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginItemError: String?
-    @State private var pendingWindowZoom: Double?
 
     var body: some View {
         FanitoSettingsForm {
+            FanServiceSettingsSection()
+
             FanitoFormSection(title: FanitoLocalization.string("Appearance and language")) {
                 FanitoSideRow(FanitoLocalization.string("Appearance")) {
-                    FanitoChoiceButtons(
-                        options: AppAppearance.allCases,
+                    FanitoMenuPicker(
+                        title: FanitoLocalization.string("Appearance"),
                         selection: Binding(
                             get: { AppAppearance(rawValue: appearance) ?? .system },
                             set: { appearance = $0.rawValue }
                         ),
-                        title: appearanceTitle,
-                        symbol: appearanceSymbol,
-                        iconOnly: true
+                        options: AppAppearance.allCases.map { ($0, appearanceTitle($0)) }
                     )
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel(FanitoLocalization.string("Appearance"))
                 }
                 FanitoSideRow(FanitoLocalization.string("Language")) {
                     FanitoMenuPicker(
@@ -57,43 +52,8 @@ struct GeneralSettings: View {
                         }
                     )
                 }
-                FanitoSideRow(FanitoLocalization.string("Window zoom")) {
-                    HStack(spacing: 8) {
-                        Text("0.5×")
-                            .font(.system(size: 12))
-                            .foregroundStyle(FanitoSettingsTheme.secondaryText)
-                        Slider(
-                            value: Binding(
-                                get: { pendingWindowZoom ?? windowZoom },
-                                set: { pendingWindowZoom = $0 }
-                            ),
-                            in: 0.5...1.5,
-                            step: 0.1,
-                            onEditingChanged: { isEditing in
-                                guard !isEditing, let pendingWindowZoom else { return }
-                                windowZoom = pendingWindowZoom
-                                self.pendingWindowZoom = nil
-                            }
-                        )
-                        .accessibilityLabel(FanitoLocalization.string("Window zoom"))
-                        .frame(width: 110)
-                        Text(String(format: "%.1f×", pendingWindowZoom ?? windowZoom))
-                            .font(.system(size: 13))
-                            .monospacedDigit()
-                            .frame(width: 34, alignment: .trailing)
-                        Button(FanitoLocalization.string("Reset")) {
-                            pendingWindowZoom = nil
-                            windowZoom = 1.0
-                        }
-                        .buttonStyle(FanitoFlatButtonStyle())
-                        .fixedSize()
-                        .disabled((pendingWindowZoom ?? windowZoom) == 1.0)
-                    }
-                    .fixedSize()
-                }
             } footer: {
                 Text(FanitoLocalization.string("Shorter intervals give smoother graphs and use slightly more CPU."))
-                Text(FanitoLocalization.string("Zoom applies to the menu bar panel."))
             }
 
             FanitoFormSection(title: FanitoLocalization.string("Behavior")) {
@@ -102,12 +62,6 @@ struct GeneralSettings: View {
                     isOn: Binding(get: { launchAtLogin }, set: updateLoginItem)
                 )
                 Toggle(FanitoLocalization.string("Show Dock icon"), isOn: $showDockIcon)
-                Toggle(isOn: $compactMenuBar) {
-                    FanitoSettingsRowLabel(
-                        title: FanitoLocalization.string("Compact menu bar"),
-                        detail: FanitoLocalization.string("Show only the first selected item")
-                    )
-                }
             } footer: {
                 if let loginItemError {
                     Text(loginItemError).foregroundStyle(FanitoSettingsTheme.error)
@@ -118,14 +72,6 @@ struct GeneralSettings: View {
 
     private func appearanceTitle(_ appearance: AppAppearance) -> String {
         FanitoLocalization.string(appearance == .system ? "Follow system" : appearance.rawValue.capitalized)
-    }
-
-    private func appearanceSymbol(_ appearance: AppAppearance) -> String? {
-        switch appearance {
-        case .system: "circle.lefthalf.filled"
-        case .light: "sun.max.fill"
-        case .dark: "moon.fill"
-        }
     }
 
     private func updateLoginItem(_ isEnabled: Bool) {

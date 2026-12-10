@@ -15,6 +15,7 @@ actor SystemSampler {
         let operatingSystem: String
         let kernel: String
         let processorCount: Int
+        let efficiencyCores: [Int]
     }
 
     private struct CPUTicks {
@@ -58,11 +59,6 @@ actor SystemSampler {
         writeOperations: UInt64,
         date: Date
     )?
-    private var previousProcessTimes: [Int32: UInt64] = [:]
-    private var previousProcessDate: Date?
-    private var previousGPUClientTimes: [Int32: UInt64] = [:]
-    private var previousGPUClientDate: Date?
-    private var processMetadata: [Int32: (name: String, path: String)] = [:]
     private var previousEnergyCounters: (values: [String: Double], date: Date)?
     private let smcReader = SMCSensorReader()
 
@@ -71,7 +67,6 @@ actor SystemSampler {
     private var didLoadGPUDevices = false
     private var cachedVolumes: [VolumeUsage] = []
     private var cachedDriveHealth = DriveHealth()
-    private var cachedProcesses: [ProcessUsage] = []
     private var cachedNetworkMetadata = NetworkMetadata(
         primaryInterfaceName: nil,
         gateway: nil,
@@ -80,14 +75,12 @@ actor SystemSampler {
         wifi: nil
     )
     private var cachedPower = PowerUsage()
-    private var lastProcessSample: Date?
     private var lastPeripheralSample: Date?
     private var lastDriveHealthSample: Date?
+    private var lastLiveThermalSample: Date?
 
-    private let processInterval: TimeInterval = 2
     private let peripheralInterval: TimeInterval = 5
     private let driveHealthInterval: TimeInterval = 5 * 60
-    private let idleProcessInterval: TimeInterval = 30
     private let idlePeripheralInterval: TimeInterval = 60
 
     // 面板隐藏时放慢采样，菜单栏不需要这么频繁地更新。
@@ -97,22 +90,16 @@ actor SystemSampler {
         isPanelVisible = isVisible
     }
 
-    func sample(forceSlowMetrics: Bool = false) -> SystemSnapshot {
+    /// livePower：菜单栏显示功耗或温度，面板关着也要按预设模式的节奏读温度、功耗这一块
+    func sample(forceSlowMetrics: Bool = false, livePower: Bool = false) -> SystemSnapshot {
         let now = Date()
+        let demand = FanThermalDemand.current
         if hostIdentity == nil {
             hostIdentity = Self.loadHostIdentity()
         }
         if !didLoadGPUDevices {
             gpuDevices = Self.loadGPUDevices()
             didLoadGPUDevices = true
-        }
-        if forceSlowMetrics || shouldRefresh(
-            lastProcessSample,
-            at: now,
-            interval: isPanelVisible ? processInterval : idleProcessInterval
-        ) {
-            cachedProcesses = sampleProcesses(at: now)
-            lastProcessSample = now
         }
         if forceSlowMetrics || shouldRefresh(
             lastPeripheralSample,
@@ -123,11 +110,27 @@ actor SystemSampler {
             cachedPower = samplePower()
             cachedNetworkMetadata = Self.loadNetworkMetadata()
             lastPeripheralSample = now
+            lastLiveThermalSample = now
+        } else if demand.needsLiveChipTemperature || livePower,
+                  shouldRefresh(lastLiveThermalSample, at: now, interval: FanThermalDemand.liveChipInterval) {
+            // 预设（曲线）模式在跑，或菜单栏显示功耗、温度：只加快温度、风扇、电池这一块，卷和网络信息仍按原节奏
+            cachedPower = samplePower()
+            lastLiveThermalSample = now
+        } else {
+            // 其余时候外设仍按低频采样，但风扇转速只是几个廉价的 SMC 读取，每个周期都读，
+            // 菜单栏的风扇转速和图标才不会 60 秒才动一次
+            cachedPower.fans = sampleFans()
         }
-        if forceSlowMetrics || shouldRefresh(lastDriveHealthSample, at: now, interval: driveHealthInterval) {
+        let driveInterval = demand.needsLiveSSDTemperature
+            ? min(driveHealthInterval, FanThermalDemand.liveSSDInterval)
+            : driveHealthInterval
+        if forceSlowMetrics || shouldRefresh(lastDriveHealthSample, at: now, interval: driveInterval) {
             let driveHealth = sampleDriveHealth()
             if driveHealth.smartStatus != nil {
                 cachedDriveHealth = driveHealth
+            } else {
+                // 读取失败：保留旧值给监控显示，但标成过期，曲线据此走「读不到温度」
+                cachedDriveHealth.temperatureIsStale = true
             }
             lastDriveHealthSample = now
         }
@@ -141,10 +144,9 @@ actor SystemSampler {
             diskActivity: sampleDiskActivity(at: now),
             driveHealth: cachedDriveHealth,
             volumes: cachedVolumes,
-            processes: cachedProcesses,
             power: cachedPower,
             gpuDevices: gpuDevices,
-            gpu: sampleGPU(at: now)
+            gpu: sampleGPU()
         )
     }
 
@@ -649,77 +651,6 @@ actor SystemSampler {
         )
     }
 
-    private func sampleProcesses(at date: Date) -> [ProcessUsage] {
-        let capacity = max(1, Int(proc_listallpids(nil, 0)))
-        var pids = [pid_t](repeating: 0, count: capacity)
-        let bytes = pids.withUnsafeMutableBytes { buffer in
-            proc_listallpids(buffer.baseAddress, Int32(buffer.count))
-        }
-        guard bytes > 0 else { return [] }
-
-        let elapsed = previousProcessDate.map { date.timeIntervalSince($0) } ?? 0
-        var currentTimes: [Int32: UInt64] = [:]
-        var usages: [ProcessUsage] = []
-
-        for pid in pids.prefix(Int(bytes)) where pid > 0 {
-            var bsd = proc_bsdinfo()
-            let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize else {
-                continue
-            }
-            let isZombie = bsd.pbi_status == UInt32(SZOMB)
-            var task = proc_taskinfo()
-            let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
-            let hasTaskInfo = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize
-            guard hasTaskInfo || isZombie else { continue }
-
-            let totalTime = hasTaskInfo ? task.pti_total_user + task.pti_total_system : 0
-            currentTimes[pid] = totalTime
-            let priorTime = previousProcessTimes[pid]
-            let previousTime = priorTime ?? totalTime
-            let timeDelta = totalTime >= previousTime ? totalTime - previousTime : 0
-            let cpu = elapsed > 0 ? Double(timeDelta) / (elapsed * 1_000_000_000) * 100 : 0
-            let wasReused = priorTime.map { totalTime < $0 } ?? false
-            let metadata: (name: String, path: String)
-            if !wasReused, let cachedMetadata = processMetadata[pid] {
-                metadata = cachedMetadata
-            } else {
-                metadata = loadProcessMetadata(pid: pid)
-            }
-            processMetadata[pid] = metadata
-
-            usages.append(ProcessUsage(
-                pid: pid,
-                name: metadata.name,
-                path: metadata.path,
-                cpuPercent: max(0, cpu),
-                memoryBytes: hasTaskInfo ? task.pti_resident_size : 0,
-                threadCount: hasTaskInfo ? Int(task.pti_threadnum) : 0,
-                parentPID: Int32(bsd.pbi_ppid),
-                isZombie: isZombie
-            ))
-        }
-
-        previousProcessTimes = currentTimes
-        previousProcessDate = date
-        processMetadata = processMetadata.filter { currentTimes[$0.key] != nil }
-        return usages.sorted { lhs, rhs in
-            if lhs.cpuPercent == rhs.cpuPercent { return lhs.memoryBytes > rhs.memoryBytes }
-            return lhs.cpuPercent > rhs.cpuPercent
-        }
-    }
-
-    private func loadProcessMetadata(pid: pid_t) -> (name: String, path: String) {
-        var nameBuffer = [CChar](repeating: 0, count: Int(MAXCOMLEN * 4))
-        let nameLength = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
-        let name = nameLength > 0 ? String(cString: nameBuffer) : "Process \(pid)"
-
-        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN * 4))
-        let pathLength = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-        let path = pathLength > 0 ? String(cString: pathBuffer) : name
-        return (name, path)
-    }
-
     private func samplePower() -> PowerUsage {
         let telemetry = Self.sampleBatteryTelemetry()
         let thermals = sampleThermals()
@@ -736,7 +667,8 @@ actor SystemSampler {
                 batteryHealthPercent: telemetry.batteryHealthPercent,
                 voltageVolts: telemetry.voltageVolts,
                 currentAmps: telemetry.currentAmps,
-                systemPowerWatts: telemetry.systemPowerWatts,
+                systemLoadWatts: telemetry.systemLoadWatts,
+                adapterInputWatts: telemetry.adapterInputWatts,
                 cpuTemperatureCelsius: thermals.cpu,
                 gpuTemperatureCelsius: thermals.gpu,
                 temperatureSensors: thermals.sensors,
@@ -769,7 +701,8 @@ actor SystemSampler {
             batteryHealthPercent: telemetry.batteryHealthPercent,
             voltageVolts: telemetry.voltageVolts,
             currentAmps: telemetry.currentAmps,
-            systemPowerWatts: telemetry.systemPowerWatts,
+            systemLoadWatts: telemetry.systemLoadWatts,
+            adapterInputWatts: telemetry.adapterInputWatts,
             cpuTemperatureCelsius: thermals.cpu,
             gpuTemperatureCelsius: thermals.gpu,
             temperatureSensors: thermals.sensors,
@@ -817,17 +750,24 @@ actor SystemSampler {
             gpuValues = appendSMCTemperatures(keys: m3GPUKeys, prefix: "GPU", to: &sensors)
         }
 
-        let fanCount = min(8, max(0, Int(smcReader.value(for: "FNum") ?? 0)))
-        let fans = (0 ..< fanCount).compactMap { index -> FanUsage? in
-            guard let speed = smcReader.value(for: "F\(index)Ac"), speed >= 0 else { return nil }
-            let name: String
-            if fanCount == 2 {
-                name = index == 0 ? "Left fan" : "Right fan"
-            } else {
-                name = "Fan \(index + 1)"
+        if hostIdentity?.chip.hasPrefix("Intel") == true {
+            // Intel：核心温度键、GPU 温度键都在 SMC 里
+            if cpuValues.isEmpty {
+                let coreKeys = (0 ..< 10).map { "TC\($0)C" }
+                let packageKeys = ["TC0D", "TC0E", "TC0F", "TC0H", "TC0P", "TCAD"]
+                let cores = appendSMCTemperatures(keys: coreKeys, prefix: "CPU core", to: &sensors)
+                // 有核心键就只用核心键：封装和邻近键（如 TC0P）会把核心温度稀释
+                cpuValues = cores.isEmpty
+                    ? appendSMCTemperatures(keys: packageKeys, prefix: "CPU", to: &sensors)
+                    : cores
             }
-            return FanUsage(index: index, name: name, revolutionsPerMinute: speed)
+            if gpuValues.isEmpty {
+                let intelGPUKeys = ["TCGC", "TG0D", "TGDD", "TG0H", "TG0P"]
+                gpuValues = appendSMCTemperatures(keys: intelGPUKeys, prefix: "GPU", to: &sensors)
+            }
         }
+
+        let fans = sampleFans()
 
         return (
             average(cpuValues),
@@ -835,6 +775,31 @@ actor SystemSampler {
             sensors,
             fans
         )
+    }
+
+    /// 风扇转速、范围、目标和模式：只读几个 SMC 键，很便宜，所以每个采样周期都读。
+    private func sampleFans() -> [FanUsage] {
+        let fanCount = min(8, max(0, Int(smcReader.value(for: "FNum") ?? 0)))
+        return (0 ..< fanCount).compactMap { index -> FanUsage? in
+            guard let speed = smcReader.value(for: "F\(index)Ac"), speed >= 0 else { return nil }
+            let name: String
+            if fanCount == 2 {
+                name = index == 0 ? "Left fan" : "Right fan"
+            } else {
+                name = "Fan \(index + 1)"
+            }
+            // 模式键新机型是 F%dmd，旧机型是 F%dMd，先试小写再试大写
+            let modeValue = smcReader.value(for: "F\(index)md") ?? smcReader.value(for: "F\(index)Md")
+            return FanUsage(
+                index: index,
+                name: name,
+                revolutionsPerMinute: speed,
+                minimumRPM: smcReader.value(for: "F\(index)Mn"),
+                maximumRPM: smcReader.value(for: "F\(index)Mx"),
+                targetRPM: smcReader.value(for: "F\(index)Tg"),
+                isManual: modeValue.map { $0 == 1 }
+            )
+        }
     }
 
     private func appendSMCTemperatures(
@@ -873,6 +838,18 @@ actor SystemSampler {
         return values.reduce(0, +) / Double(values.count)
     }
 
+    /// 按类名取第一个注册表节点的全部属性
+    private static func registryProperties(matching className: String) -> [String: Any]? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var properties: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS else {
+            return nil
+        }
+        return properties?.takeRetainedValue() as? [String: Any]
+    }
+
     private static func sampleBatteryTelemetry() -> PowerUsage {
         let service = IOServiceGetMatchingService(
             kIOMainPortDefault,
@@ -891,14 +868,18 @@ actor SystemSampler {
             let values = properties?.takeRetainedValue() as? [String: Any]
         else { return PowerUsage() }
 
-        let temperature = (values["Temperature"] as? NSNumber).map { $0.doubleValue / 100 }
+        // 新系统顶层不再放这些读数：容量在自己的 BatteryData 里，温度和故障状态在子节点 AppleSmartBatteryPack 的 BatteryData 里
+        let batteryData = values["BatteryData"] as? [String: Any]
+        let packData = Self.registryProperties(matching: "AppleSmartBatteryPack")?["BatteryData"] as? [String: Any]
+        let number = { (key: String) in (values[key] ?? batteryData?[key] ?? packData?[key]) as? NSNumber }
+        let temperature = number("Temperature").map { $0.doubleValue / 100 }
         let externalPowerConnected = (values["ExternalConnected"] as? NSNumber)?.boolValue ?? false
         let cycleCount = (values["CycleCount"] as? NSNumber)?.intValue
-        let batteryHealth = (values["PermanentFailureStatus"] as? NSNumber).map {
+        let batteryHealth = number("PermanentFailureStatus").map {
             $0.intValue == 0 ? "Normal" : "Service recommended"
         }
-        let rawMaximumCapacity = (values["AppleRawMaxCapacity"] as? NSNumber)?.doubleValue
-        let designCapacity = (values["DesignCapacity"] as? NSNumber)?.doubleValue
+        let rawMaximumCapacity = number("AppleRawMaxCapacity")?.doubleValue
+        let designCapacity = number("DesignCapacity")?.doubleValue
         let batteryHealthPercent: Double? = if let rawMaximumCapacity,
                                                let designCapacity,
                                                designCapacity > 0 {
@@ -907,9 +888,11 @@ actor SystemSampler {
             nil
         }
         let voltage = (values["Voltage"] as? NSNumber).map { $0.doubleValue / 1_000 }
-        let current = (values["InstantAmperage"] as? NSNumber).map { $0.doubleValue / 1_000 }
+        // 电流带符号：放电时是负数
+        let current = (values["InstantAmperage"] as? NSNumber).map { Double($0.int64Value) / 1_000 }
         let powerTelemetry = values["PowerTelemetryData"] as? [String: Any]
-        let systemPower = (powerTelemetry?["SystemPowerIn"] as? NSNumber).map { $0.doubleValue / 1_000 }
+        let systemLoad = (powerTelemetry?["SystemLoad"] as? NSNumber).map { $0.doubleValue / 1_000 }
+        let adapterInput = (powerTelemetry?["SystemPowerIn"] as? NSNumber).map { $0.doubleValue / 1_000 }
 
         return PowerUsage(
             isExternalPowerConnected: externalPowerConnected,
@@ -919,7 +902,8 @@ actor SystemSampler {
             batteryHealthPercent: batteryHealthPercent,
             voltageVolts: voltage,
             currentAmps: current,
-            systemPowerWatts: systemPower
+            systemLoadWatts: systemLoad,
+            adapterInputWatts: adapterInput
         )
     }
 
@@ -993,7 +977,7 @@ actor SystemSampler {
         }
     }
 
-    private func sampleGPU(at date: Date) -> GPUUsage {
+    private func sampleGPU() -> GPUUsage {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
             kIOMainPortDefault,
@@ -1008,7 +992,6 @@ actor SystemSampler {
         var renderer: Double?
         var tiler: Double?
         var allocatedMemory: UInt64?
-        var clientTimes: [Int32: UInt64] = [:]
         var service = IOIteratorNext(iterator)
 
         while service != 0 {
@@ -1031,93 +1014,14 @@ actor SystemSampler {
             if let bytes = value["Alloc system memory"] as? NSNumber {
                 allocatedMemory = max(allocatedMemory ?? 0, bytes.uint64Value)
             }
-            collectGPUClientTimes(from: service, into: &clientTimes)
         }
 
         return GPUUsage(
             utilizationPercent: utilization,
             rendererPercent: renderer,
             tilerPercent: tiler,
-            allocatedMemoryBytes: allocatedMemory,
-            clients: gpuClients(from: clientTimes, at: date)
+            allocatedMemoryBytes: allocatedMemory
         )
-    }
-
-    private func collectGPUClientTimes(
-        from accelerator: io_registry_entry_t,
-        into result: inout [Int32: UInt64]
-    ) {
-        var iterator: io_iterator_t = 0
-        guard IORegistryEntryCreateIterator(
-            accelerator,
-            kIOServicePlane,
-            IOOptionBits(kIORegistryIterateRecursively),
-            &iterator
-        ) == KERN_SUCCESS else { return }
-        defer { IOObjectRelease(iterator) }
-
-        var entry = IOIteratorNext(iterator)
-        while entry != 0 {
-            defer {
-                IOObjectRelease(entry)
-                entry = IOIteratorNext(iterator)
-            }
-            guard let creator = IORegistryEntryCreateCFProperty(
-                entry,
-                "IOUserClientCreator" as CFString,
-                kCFAllocatorDefault,
-                0
-            )?.takeRetainedValue() as? String,
-                let pid = gpuClientPID(from: creator),
-                let usages = IORegistryEntryCreateCFProperty(
-                    entry,
-                    "AppUsage" as CFString,
-                    kCFAllocatorDefault,
-                    0
-                )?.takeRetainedValue() as? [[String: Any]]
-            else { continue }
-
-            let total = usages.reduce(UInt64(0)) { partial, usage in
-                partial + ((usage["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0)
-            }
-            result[pid, default: 0] += total
-        }
-    }
-
-    private func gpuClientPID(from creator: String) -> Int32? {
-        guard creator.hasPrefix("pid ") else { return nil }
-        let start = creator.index(creator.startIndex, offsetBy: 4)
-        let end = creator[start...].firstIndex(of: ",") ?? creator.endIndex
-        return Int32(creator[start ..< end].trimmingCharacters(in: .whitespaces))
-    }
-
-    private func gpuClients(from times: [Int32: UInt64], at date: Date) -> [GPUClientUsage] {
-        let elapsed = previousGPUClientDate.map { date.timeIntervalSince($0) } ?? 0
-        defer {
-            previousGPUClientTimes = times
-            previousGPUClientDate = date
-        }
-
-        return times.compactMap { pid, current -> GPUClientUsage? in
-            guard let previous = previousGPUClientTimes[pid], current >= previous else { return nil }
-            let utilization = elapsed > 0
-                ? min(100, Double(current - previous) / (elapsed * 1_000_000_000) * 100)
-                : 0
-            let process = cachedProcesses.first { $0.pid == pid }
-            let name = process?.name ?? processMetadata[pid]?.name ?? loadProcessMetadata(pid: pid).name
-            return GPUClientUsage(
-                pid: pid,
-                name: name,
-                memoryBytes: process?.memoryBytes ?? 0,
-                utilizationPercent: max(0, utilization)
-            )
-        }
-        .sorted { lhs, rhs in
-            if lhs.utilizationPercent == rhs.utilizationPercent {
-                return lhs.memoryBytes > rhs.memoryBytes
-            }
-            return lhs.utilizationPercent > rhs.utilizationPercent
-        }
     }
 
     private func sampleHost() -> HostDetails {
@@ -1133,7 +1037,8 @@ actor SystemSampler {
             kernel: hostIdentity.kernel,
             uptime: ProcessInfo.processInfo.systemUptime,
             loadAverages: averages,
-            processorCount: hostIdentity.processorCount
+            processorCount: hostIdentity.processorCount,
+            efficiencyCores: hostIdentity.efficiencyCores
         )
     }
 
@@ -1153,8 +1058,44 @@ actor SystemSampler {
             chip: sysctlString("machdep.cpu.brand_string") ?? "Apple Silicon",
             operatingSystem: FanitoSystemInfo.versionDescription(language: .english),
             kernel: "Darwin \(release)",
-            processorCount: ProcessInfo.processInfo.processorCount
+            processorCount: ProcessInfo.processInfo.processorCount,
+            efficiencyCores: loadEfficiencyCores()
         )
+    }
+
+    /// 哪些逻辑核是能效核：设备树 cpus 下每个核心有 cluster-type（E 或 P）和 logical-cpu-id；
+    /// Intel 没有这两项，返回空数组，界面就不分组
+    private static func loadEfficiencyCores() -> [Int] {
+        let cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus")
+        guard cpus != 0 else { return [] }
+        defer { IOObjectRelease(cpus) }
+        var iterator: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(cpus, kIODeviceTreePlane, &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+
+        var cores: [Int] = []
+        var entry = IOIteratorNext(iterator)
+        while entry != 0 {
+            defer {
+                IOObjectRelease(entry)
+                entry = IOIteratorNext(iterator)
+            }
+            let type = IORegistryEntryCreateCFProperty(entry, "cluster-type" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? Data
+            guard type?.first == UInt8(ascii: "E"),
+                  let id = registryInteger(entry, "logical-cpu-id")
+            else { continue }
+            cores.append(id)
+        }
+        return cores.sorted()
+    }
+
+    /// 设备树里的整数有的是数字、有的是小端字节
+    private static func registryInteger(_ entry: io_registry_entry_t, _ key: String) -> Int? {
+        let value = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        if let number = value as? NSNumber { return number.intValue }
+        guard let data = value as? Data, !data.isEmpty else { return nil }
+        return data.prefix(8).enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
     }
 
     private static func sysctlString(_ name: String) -> String? {

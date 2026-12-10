@@ -9,6 +9,7 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
     private weak var monitor: SystemMonitor?
     private var showSettings: (() -> Void)?
     private var defaultsObserver: NSObjectProtocol?
+    private var mouseMovedMonitor: Any?
     private var isOpeningSettings = false
 
     override init() {
@@ -28,10 +29,27 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyPreferences() }
         }
+        installMouseMovedRouting()
+    }
+
+    /// 鼠标在面板、设置窗口上移动时直接交给这个窗口，不走系统的广播。
+    /// 系统会把移动事件也发给「在后台收鼠标移动」的窗口，菜单栏图标的副本窗口会卡在这个状态，
+    /// 每次移动都把光标设回箭头，和悬停设的小手来回抢，光标就闪。
+    private func installMouseMovedRouting() {
+        mouseMovedMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, let window = event.window, window.isVisible,
+                      window === self.panelWindow || window === self.settingsWindow else { return false }
+                window.sendEvent(event)
+                return true
+            }
+            return handled ? nil : event
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+        if let mouseMovedMonitor { NSEvent.removeMonitor(mouseMovedMonitor) }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -51,6 +69,8 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func openSettings() {
+        // 先标记设置开着，面板收起时界面数据不中断
+        monitor?.setSettingsOpen(true)
         panelWindow?.orderOut(nil)
         isOpeningSettings = true
         NSApp.setActivationPolicy(.regular)
@@ -72,6 +92,7 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func settingsWillClose() {
+        monitor?.setSettingsOpen(false)
         isOpeningSettings = false
         restoreActivationPolicy(settingsVisible: false)
     }

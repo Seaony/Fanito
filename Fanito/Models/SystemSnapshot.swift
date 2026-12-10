@@ -178,33 +178,24 @@ struct DriveHealth: Sendable {
     var trimEnabled: Bool?
     var temperatureCelsius: Double?
     var totalWrittenBytes: UInt64?
+    /// 最近一次读取 SMART 失败，`temperatureCelsius` 是旧值：监控可以照常显示并标过期，风扇曲线不能用。
+    var temperatureIsStale = false
 
     nonisolated init(
         model: String? = nil,
         smartStatus: String? = nil,
         trimEnabled: Bool? = nil,
         temperatureCelsius: Double? = nil,
-        totalWrittenBytes: UInt64? = nil
+        totalWrittenBytes: UInt64? = nil,
+        temperatureIsStale: Bool = false
     ) {
+        self.temperatureIsStale = temperatureIsStale
         self.model = model
         self.smartStatus = smartStatus
         self.trimEnabled = trimEnabled
         self.temperatureCelsius = temperatureCelsius
         self.totalWrittenBytes = totalWrittenBytes
     }
-}
-
-struct ProcessUsage: Identifiable, Sendable {
-    let pid: Int32
-    let name: String
-    let path: String
-    let cpuPercent: Double
-    let memoryBytes: UInt64
-    let threadCount: Int
-    let parentPID: Int32
-    let isZombie: Bool
-
-    var id: Int32 { pid }
 }
 
 struct TemperatureSensor: Identifiable, Sendable {
@@ -218,8 +209,34 @@ struct FanUsage: Identifiable, Sendable {
     let index: Int
     let name: String
     let revolutionsPerMinute: Double
+    /// 硬件最低转速（F%dMn），读不到为 nil。
+    let minimumRPM: Double?
+    /// 硬件最高转速（F%dMx），读不到为 nil。
+    let maximumRPM: Double?
+    /// 当前目标转速（F%dTg），读不到为 nil。
+    let targetRPM: Double?
+    /// 是否处于手动模式（模式键为 1），读不到为 nil。
+    let isManual: Bool?
 
     var id: Int { index }
+
+    nonisolated init(
+        index: Int,
+        name: String,
+        revolutionsPerMinute: Double,
+        minimumRPM: Double? = nil,
+        maximumRPM: Double? = nil,
+        targetRPM: Double? = nil,
+        isManual: Bool? = nil
+    ) {
+        self.index = index
+        self.name = name
+        self.revolutionsPerMinute = revolutionsPerMinute
+        self.minimumRPM = minimumRPM
+        self.maximumRPM = maximumRPM
+        self.targetRPM = targetRPM
+        self.isManual = isManual
+    }
 }
 
 struct PowerUsage: Sendable {
@@ -233,7 +250,10 @@ struct PowerUsage: Sendable {
     var batteryHealthPercent: Double?
     var voltageVolts: Double?
     var currentAmps: Double?
-    var systemPowerWatts: Double?
+    /// 整机负载（电池遥测的 SystemLoad）
+    var systemLoadWatts: Double?
+    /// 从电源适配器进来的功率（电池遥测的 SystemPowerIn），没插电时是 0
+    var adapterInputWatts: Double?
     var cpuTemperatureCelsius: Double?
     var gpuTemperatureCelsius: Double?
     var temperatureSensors: [TemperatureSensor]
@@ -254,7 +274,8 @@ struct PowerUsage: Sendable {
         batteryHealthPercent: Double? = nil,
         voltageVolts: Double? = nil,
         currentAmps: Double? = nil,
-        systemPowerWatts: Double? = nil,
+        systemLoadWatts: Double? = nil,
+        adapterInputWatts: Double? = nil,
         cpuTemperatureCelsius: Double? = nil,
         gpuTemperatureCelsius: Double? = nil,
         temperatureSensors: [TemperatureSensor] = [],
@@ -274,7 +295,8 @@ struct PowerUsage: Sendable {
         self.batteryHealthPercent = batteryHealthPercent
         self.voltageVolts = voltageVolts
         self.currentAmps = currentAmps
-        self.systemPowerWatts = systemPowerWatts
+        self.systemLoadWatts = systemLoadWatts
+        self.adapterInputWatts = adapterInputWatts
         self.cpuTemperatureCelsius = cpuTemperatureCelsius
         self.gpuTemperatureCelsius = gpuTemperatureCelsius
         self.temperatureSensors = temperatureSensors
@@ -283,6 +305,12 @@ struct PowerUsage: Sendable {
         self.gpuPowerWatts = gpuPowerWatts
         self.neuralEnginePowerWatts = neuralEnginePowerWatts
         self.memoryPowerWatts = memoryPowerWatts
+    }
+
+    /// 电池功率：电压 × 瞬时电流，正数是在充电，负数是电池在供电
+    var batteryWatts: Double? {
+        guard let voltageVolts, let currentAmps else { return nil }
+        return voltageVolts * currentAmps
     }
 }
 
@@ -301,34 +329,22 @@ struct GPUDeviceInfo: Identifiable, Sendable {
     var id: UInt64 { registryID }
 }
 
-struct GPUClientUsage: Identifiable, Sendable {
-    let pid: Int32
-    let name: String
-    let memoryBytes: UInt64
-    let utilizationPercent: Double
-
-    var id: Int32 { pid }
-}
-
 struct GPUUsage: Sendable {
     var utilizationPercent: Double?
     var rendererPercent: Double?
     var tilerPercent: Double?
     var allocatedMemoryBytes: UInt64?
-    var clients: [GPUClientUsage]
 
     nonisolated init(
         utilizationPercent: Double? = nil,
         rendererPercent: Double? = nil,
         tilerPercent: Double? = nil,
-        allocatedMemoryBytes: UInt64? = nil,
-        clients: [GPUClientUsage] = []
+        allocatedMemoryBytes: UInt64? = nil
     ) {
         self.utilizationPercent = utilizationPercent
         self.rendererPercent = rendererPercent
         self.tilerPercent = tilerPercent
         self.allocatedMemoryBytes = allocatedMemoryBytes
-        self.clients = clients
     }
 }
 
@@ -341,6 +357,8 @@ struct HostDetails: Sendable {
     var uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     var loadAverages: [Double] = [0, 0, 0]
     var processorCount = ProcessInfo.processInfo.processorCount
+    /// 能效核的逻辑核编号；Intel 或读不到时为空
+    var efficiencyCores: [Int] = []
 
     nonisolated init(
         name: String = ProcessInfo.processInfo.hostName,
@@ -350,7 +368,8 @@ struct HostDetails: Sendable {
         kernel: String = "Darwin",
         uptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
         loadAverages: [Double] = [0, 0, 0],
-        processorCount: Int = ProcessInfo.processInfo.processorCount
+        processorCount: Int = ProcessInfo.processInfo.processorCount,
+        efficiencyCores: [Int] = []
     ) {
         self.name = name
         self.model = model
@@ -360,6 +379,7 @@ struct HostDetails: Sendable {
         self.uptime = uptime
         self.loadAverages = loadAverages
         self.processorCount = processorCount
+        self.efficiencyCores = efficiencyCores
     }
 }
 
@@ -372,7 +392,6 @@ struct SystemSnapshot: Sendable {
     var diskActivity = DiskActivity()
     var driveHealth = DriveHealth()
     var volumes: [VolumeUsage] = []
-    var processes: [ProcessUsage] = []
     var power = PowerUsage()
     var gpuDevices: [GPUDeviceInfo] = []
     var gpu = GPUUsage()

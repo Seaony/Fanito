@@ -5,17 +5,19 @@ enum FanitoSettingsTheme {
     static let background = adaptive(light: 0xF4F4F3, dark: 0x1F1F21, lightHighContrast: 0xFFFFFF, darkHighContrast: 0x121214)
     static let surface = adaptive(light: 0xEDEDEB, dark: 0x272729, lightHighContrast: 0xEAEAE8, darkHighContrast: 0x222224)
     static let border = adaptive(light: 0xDADAD8, dark: 0x37373A, lightHighContrast: 0x6A6A6E, darkHighContrast: 0xA8A8AC)
+    static let separator = adaptive(light: 0xE4E4E2, dark: 0x303033, lightHighContrast: 0x8A8A8E, darkHighContrast: 0x8A8A8E)
     static let controlFill = adaptive(light: 0xE0E0DD, dark: 0x3A3A3E, lightHighContrast: 0xD8D8D5, darkHighContrast: 0x3A3A3E)
     static let primaryText = adaptive(light: 0x1D1D1F, dark: 0xF2F2F4, lightHighContrast: 0x000000, darkHighContrast: 0xFFFFFF)
     static let secondaryText = adaptive(light: 0x616166, dark: 0xA8A8AD, lightHighContrast: 0x3E3E42, darkHighContrast: 0xD4D4D8)
+    static let controlProminent = adaptive(light: 0xD2D2CF, dark: 0x4A4A4F, lightHighContrast: 0xC4C4C0, darkHighContrast: 0x56565B)
     static let actionText = adaptive(light: 0xFFFFFF, dark: 0xFFFFFF, lightHighContrast: 0xFFFFFF, darkHighContrast: 0x000000)
     static let actionHover = adaptive(light: 0x2466D4, dark: 0x2466D4, lightHighContrast: 0x184FAE, darkHighContrast: 0x8AB8FF)
     static let actionPressed = adaptive(light: 0x1F5BC0, dark: 0x1F5BC0, lightHighContrast: 0x14449A, darkHighContrast: 0xA6C8FF)
     static let disabledText = adaptive(light: 0x505055, dark: 0xB4B4B9, lightHighContrast: 0x2E2E32, darkHighContrast: 0xDCDCE0)
     static let disabledSurface = adaptive(light: 0xE6E6E4, dark: 0x2F2F32, lightHighContrast: 0xE0E0DE, darkHighContrast: 0x2C2C2F)
     static let error = adaptive(light: 0xB4232A, dark: 0xFF7B72, lightHighContrast: 0x7A141A, darkHighContrast: 0xFFA39C)
-    static let accent = FanitoPalette.blue
-    static let focus = FanitoPalette.blue
+    static let accent = FanitoPalette.green
+    static let focus = FanitoPalette.green
 
     private static func adaptive(
         light: UInt32, dark: UInt32, lightHighContrast: UInt32, darkHighContrast: UInt32
@@ -85,8 +87,7 @@ struct FanitoFormSection<Content: View, Footer: View>: View {
                     }
                 }
             }
-            .background(FanitoSettingsTheme.surface, in: shape)
-            .overlay { shape.strokeBorder(FanitoSettingsTheme.border, lineWidth: 0.5) }
+            .fanitoCard(in: shape)
             footer.font(.system(size: 12))
                 .foregroundStyle(FanitoSettingsTheme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
@@ -153,7 +154,8 @@ struct FanitoFormSwitchStyle: ToggleStyle {
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.small)
-                .pointerStyle(isEnabled ? .link : nil)
+                .fanitoHoverHighlight(in: Capsule(), isEnabled: isEnabled, outset: 3)
+                .fanitoPointingHand(isEnabled)
         }
     }
 }
@@ -183,7 +185,7 @@ struct FanitoMenuPicker<Value: Hashable>: View {
         .buttonStyle(FanitoMenuPickerButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize(horizontal: false, vertical: true)
-        .pointerStyle(isEnabled ? .link : nil)
+        .fanitoPointingHand(isEnabled)
         .accessibilityLabel(title)
         .accessibilityValue(currentTitle)
     }
@@ -231,101 +233,6 @@ struct FanitoSeparator: View {
     }
 }
 
-struct FanitoChoiceButtons<Value: Hashable>: View {
-    let options: [Value]
-    @Binding var selection: Value
-    let title: (Value) -> String
-    let symbol: (Value) -> String?
-    /// 只显示图标时，文字改作悬停提示和读屏名称。
-    var iconOnly = false
-    @Namespace private var selectionSpace
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.self) { option in
-                FanitoChoiceSegment(
-                    title: title(option), symbol: symbol(option), iconOnly: iconOnly,
-                    selected: option == selection, space: selectionSpace
-                ) {
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
-                        selection = option
-                    }
-                }
-            }
-        }
-        .padding(3)
-        .background(
-            FanitoSettingsTheme.controlFill,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-    }
-}
-
-private struct FanitoChoiceSegment: View {
-    let title: String
-    let symbol: String?
-    let iconOnly: Bool
-    let selected: Bool
-    let space: Namespace.ID
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if let symbol {
-                    Image(systemName: symbol).accessibilityHidden(true)
-                }
-                if !iconOnly { Text(title) }
-            }
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(
-                !isEnabled ? FanitoSettingsTheme.disabledText
-                    : selected ? FanitoSettingsTheme.actionText : FanitoSettingsTheme.primaryText
-            )
-            .padding(.horizontal, iconOnly ? FanitoSettingsSpace.sm : 14)
-            .frame(height: iconOnly ? 22 : 28)
-            .background {
-                if selected {
-                    shape.fill(isEnabled ? FanitoSettingsTheme.accent : FanitoSettingsTheme.disabledSurface)
-                        .matchedGeometryEffect(id: "selected", in: space)
-                } else if hovering && isEnabled {
-                    shape.fill(FanitoSettingsTheme.primaryText.opacity(0.06))
-                }
-            }
-            .contentShape(shape)
-        }
-        .buttonStyle(FanitoChoicePressStyle())
-        .pointerStyle(isEnabled ? .link : nil)
-        .onHover { hovering = $0 }
-        .help(iconOnly ? title : "")
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-private struct FanitoChoicePressStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        configuration.label
-            .overlay {
-                shape.fill(FanitoSettingsTheme.primaryText.opacity(configuration.isPressed && isEnabled ? 0.12 : 0))
-            }
-            .overlay {
-                shape.strokeBorder(isFocused ? FanitoSettingsTheme.focus : .clear, lineWidth: 2)
-            }
-            .offset(y: configuration.isPressed && isEnabled && !reduceMotion ? 1 : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
 struct FanitoFlatButtonStyle: ButtonStyle {
     var prominent = false
     var compact = false
@@ -337,7 +244,7 @@ struct FanitoFlatButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: compact ? 6 : 7, style: .continuous)
         return configuration.label
-            .font(.system(size: compact ? 11 : 13, weight: .medium))
+            .font(.system(size: compact ? 11 : 13, weight: prominent ? .semibold : .medium))
             .padding(.horizontal, compact ? 0 : 14)
             .frame(width: compact ? 22 : nil, height: compact ? 22 : nil)
             .frame(minHeight: compact ? nil : 28)
@@ -348,7 +255,7 @@ struct FanitoFlatButtonStyle: ButtonStyle {
                 shape.strokeBorder(isFocused ? FanitoSettingsTheme.focus : .clear, lineWidth: 2)
             }
             .contentShape(shape)
-            .pointerStyle(isEnabled ? .link : nil)
+            .fanitoPointingHand(isEnabled)
             .offset(y: configuration.isPressed && isEnabled && !reduceMotion ? 1 : 0)
             .onHover { hovering = $0 }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
@@ -357,20 +264,17 @@ struct FanitoFlatButtonStyle: ButtonStyle {
 
     private func background(_ configuration: Configuration) -> Color {
         guard isEnabled else { return FanitoSettingsTheme.disabledSurface }
-        guard prominent else { return FanitoSettingsTheme.controlFill }
-        return configuration.isPressed ? FanitoSettingsTheme.actionPressed
-            : hovering ? FanitoSettingsTheme.actionHover : FanitoSettingsTheme.accent
+        return prominent ? FanitoSettingsTheme.controlProminent : FanitoSettingsTheme.controlFill
     }
 
     private func overlayOpacity(_ configuration: Configuration) -> Double {
-        guard isEnabled, !prominent else { return 0 }
+        guard isEnabled else { return 0 }
         if configuration.isPressed { return 0.12 }
         return hovering ? 0.06 : 0
     }
 
     private func foreground(_ configuration: Configuration) -> Color {
         if !isEnabled { return FanitoSettingsTheme.disabledText }
-        if prominent { return FanitoSettingsTheme.actionText }
         return configuration.role == .destructive ? FanitoSettingsTheme.error : FanitoSettingsTheme.primaryText
     }
 }
@@ -403,5 +307,13 @@ extension View {
         }
             .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
             .overlay(alignment: .top) { FanitoSeparator() }
+    }
+}
+
+extension View {
+    /// 设置里的实心卡片：surface 底加细描边，`stroke` 可换成更深的描边色
+    func fanitoCard<S: InsettableShape>(in shape: S, stroke: Color = FanitoSettingsTheme.border, lineWidth: CGFloat = 0.5) -> some View {
+        background(FanitoSettingsTheme.surface, in: shape)
+            .overlay { shape.strokeBorder(stroke, lineWidth: lineWidth) }
     }
 }

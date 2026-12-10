@@ -9,7 +9,6 @@ enum FanitoPalette {
     static let insetSecondary = adaptive(light: rgb(0xF7F7F9), dark: rgb(0x141416))
     static let control = adaptive(light: rgb(0xEAEAEF), dark: rgb(0x1C1C1F))
     static let controlHover = adaptive(light: rgb(0xE0E0E6), dark: rgb(0x26262A))
-    static let controlSelected = adaptive(light: rgb(0xD6D6DD), dark: rgb(0x3A3A3F))
 
     static let foreground = adaptive(light: rgb(0x16161A), dark: rgb(0xFFFFFF))
     static let foregroundSecondary = adaptive(
@@ -35,6 +34,28 @@ enum FanitoPalette {
     static let panelLine = adaptive(
         light: rgb(0x000000, alpha: 0.09),
         dark: rgb(0xFFFFFF, alpha: 0.09)
+    )
+    /// 面板玻璃底的压暗层：系统给菜单栏窗口的是不分明暗的透明玻璃，暗色要靠这层压暗；亮色不加
+    static let panelDimming = adaptive(
+        light: rgb(0xFFFFFF, alpha: 0),
+        dark: rgb(0x1A1A20, alpha: 0.56)
+    )
+    /// 磨砂控件：底槽、悬停、选中段和选中段的细边
+    static let chip = adaptive(
+        light: rgb(0xFFFFFF, alpha: 0.55),
+        dark: rgb(0xFFFFFF, alpha: 0.07)
+    )
+    static let chipHover = adaptive(
+        light: rgb(0xFFFFFF, alpha: 0.8),
+        dark: rgb(0xFFFFFF, alpha: 0.11)
+    )
+    static let chipSelected = adaptive(
+        light: rgb(0xFFFFFF, alpha: 1),
+        dark: rgb(0xFFFFFF, alpha: 0.20)
+    )
+    static let chipSelectedBorder = adaptive(
+        light: rgb(0x000000, alpha: 0.06),
+        dark: rgb(0xFFFFFF, alpha: 0.22)
     )
     static let footerLine = adaptive(
         light: rgb(0x000000, alpha: 0.09),

@@ -29,9 +29,37 @@ private final class UpdateWindowLevelCoordinator: NSObject, SPUStandardUserDrive
     }
 }
 
+/// Sparkle 正常检查（每日自动检查、手动检查）的结果：找到就是新版本号，没有就是 nil
+@MainActor
+private final class UpdateResultDelegate: NSObject, SPUUpdaterDelegate {
+    var onResult: ((String?) -> Void)?
+
+    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        onResult?(item.displayVersionString)
+    }
+
+    func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
+        onResult?(nil)
+    }
+
+    // 用户在更新窗口点了「跳过此版本」，面板不再提示它
+    func updater(
+        _ updater: SPUUpdater,
+        userDidMake choice: SPUUserUpdateChoice,
+        forUpdate updateItem: SUAppcastItem,
+        state: SPUUserUpdateState
+    ) {
+        if choice == .skip { onResult?(nil) }
+    }
+}
+
 @MainActor
 final class UpdateController: ObservableObject {
     @Published private(set) var canCheckForUpdates = false
+    /// 有新版本时是它的版本号，面板标题栏据此显示「有新版本」；存起来，重启后不丢
+    @Published private(set) var availableVersion: String? {
+        didSet { UserDefaults.standard.set(availableVersion, forKey: PreferenceKey.availableUpdateVersion) }
+    }
     @Published private(set) var automaticallyChecksForUpdates = false
     @Published private(set) var automaticallyDownloadsUpdates = false
     @Published private(set) var allowsAutomaticUpdates = false
@@ -39,6 +67,7 @@ final class UpdateController: ObservableObject {
     let configurationError: String?
 
     private let userDriverDelegate = UpdateWindowLevelCoordinator()
+    private let resultDelegate = UpdateResultDelegate()
     private let updaterController: SPUStandardUpdaterController?
     private var observations: Set<AnyCancellable> = []
 
@@ -62,7 +91,7 @@ final class UpdateController: ObservableObject {
 
         let controller = SPUStandardUpdaterController(
             startingUpdater: true,
-            updaterDelegate: nil,
+            updaterDelegate: resultDelegate,
             userDriverDelegate: userDriverDelegate
         )
         let updater = controller.updater
@@ -72,6 +101,13 @@ final class UpdateController: ObservableObject {
         automaticallyChecksForUpdates = updater.automaticallyChecksForUpdates
         automaticallyDownloadsUpdates = updater.automaticallyDownloadsUpdates
         allowsAutomaticUpdates = updater.allowsAutomaticUpdates
+        // 已经装上存下的版本或更新的版本，就不再提示
+        let current = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let stored = UserDefaults.standard.string(forKey: PreferenceKey.availableUpdateVersion)
+        availableVersion = stored.flatMap {
+            SUStandardVersionComparator.default.compareVersion($0, toVersion: current) == .orderedDescending ? $0 : nil
+        }
+        resultDelegate.onResult = { [weak self] in self?.availableVersion = $0 }
 
         updater.publisher(for: \.canCheckForUpdates)
             .receive(on: RunLoop.main)

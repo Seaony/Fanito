@@ -42,17 +42,20 @@ struct AboutSettings: View {
                 } label: {
                     Label(FanitoLocalization.string("Check for updates"), systemImage: "arrow.triangle.2.circlepath")
                 }
+                .buttonStyle(FanitoFlatButtonStyle())
                 .disabled(!updates.canCheckForUpdates)
                 Button {
                     exportDiagnostics()
                 } label: {
                     Label(FanitoLocalization.string("Export diagnostics…"), systemImage: "square.and.arrow.up")
                 }
+                .buttonStyle(FanitoFlatButtonStyle())
                 Button(role: .destructive) {
                     NSApp.terminate(nil)
                 } label: {
                     Label(FanitoLocalization.string("Quit"), systemImage: "power")
                 }
+                .buttonStyle(FanitoFlatButtonStyle())
             }
             .fixedSize()
             if let exportError {
