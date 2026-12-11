@@ -35,29 +35,35 @@ struct FanBladesGraphic: View {
     /// 叶片的初始角度与不透明度
     private static let blades: [(degrees: Double, opacity: Double)] = [(-20, 0.92), (70, 0.62), (160, 0.42), (250, 0.26)]
 
+    private static let ringPath = Path(ellipseIn: CGRect(x: 3, y: 3, width: 94, height: 94))
+    private static let hubPath = Path(ellipseIn: CGRect(x: 42, y: 42, width: 16, height: 16))
+    /// 预先把 4 片叶子转到各自角度，每帧只需旋转画布一次，避免 4 次上下文复制和 12 次矩阵变换
+    private static let preRotatedBlades: [(path: Path, opacity: Double)] = blades.map { blade in
+        let radians = CGFloat(blade.degrees * .pi / 180)
+        let transform = CGAffineTransform(translationX: 50, y: 50)
+            .rotated(by: radians)
+            .translatedBy(x: -50, y: -50)
+        return (petal.applying(transform), blade.opacity)
+    }
+
     private static func draw(_ canvas: inout GraphicsContext, size: CGSize, angle: Double) {
         let scale = min(size.width, size.height) / 100
         let ink = FanitoPalette.foreground
         canvas.translateBy(x: (size.width - 100 * scale) / 2, y: (size.height - 100 * scale) / 2)
         canvas.scaleBy(x: scale, y: scale)
 
-        let ring = Path(ellipseIn: CGRect(x: 3, y: 3, width: 94, height: 94))
-        canvas.fill(ring, with: .color(ink.opacity(0.06)))
-        canvas.stroke(ring, with: .color(ink.opacity(0.16)), lineWidth: 2)
+        canvas.fill(ringPath, with: .color(ink.opacity(0.06)))
+        canvas.stroke(ringPath, with: .color(ink.opacity(0.16)), lineWidth: 2)
 
         var rotated = canvas
         rotated.translateBy(x: 50, y: 50)
         rotated.rotate(by: .degrees(angle))
         rotated.translateBy(x: -50, y: -50)
-        for blade in blades {
-            var layer = rotated
-            layer.translateBy(x: 50, y: 50)
-            layer.rotate(by: .degrees(blade.degrees))
-            layer.translateBy(x: -50, y: -50)
-            layer.fill(petal, with: .color(ink.opacity(blade.opacity)))
+        for blade in preRotatedBlades {
+            rotated.fill(blade.path, with: .color(ink.opacity(blade.opacity)))
         }
 
-        canvas.fill(Path(ellipseIn: CGRect(x: 42, y: 42, width: 16, height: 16)), with: .color(ink.opacity(0.95)))
+        canvas.fill(hubPath, with: .color(ink.opacity(0.95)))
     }
 }
 
@@ -71,14 +77,9 @@ extension FanBladesGraphic {
         context.translateBy(x: rect.midX - 50 * scale, y: rect.midY + 50 * scale)
         context.scaleBy(x: scale, y: -scale)
         context.setFillColor(gray: 0, alpha: 1)
-        for blade in blades {
-            context.saveGState()
-            context.translateBy(x: 50, y: 50)
-            context.rotate(by: blade.degrees * .pi / 180)
-            context.translateBy(x: -50, y: -50)
-            context.addPath(petal.cgPath)
+        for blade in preRotatedBlades {
+            context.addPath(blade.path.cgPath)
             context.fillPath()
-            context.restoreGState()
         }
         context.setBlendMode(.clear)
         context.fillEllipse(in: CGRect(x: 41, y: 41, width: 18, height: 18))

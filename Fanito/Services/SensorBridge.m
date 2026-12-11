@@ -5,11 +5,11 @@
 #import <IOKit/IOCFPlugIn.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/storage/nvme/NVMeSMARTLibExternal.h>
-#import <dlfcn.h>
+#import <math.h>
+#import <os/lock.h>
 
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
-typedef struct IOReportSubscriptionRef *IOReportSubscriptionRef;
 
 #ifdef __LP64__
 typedef double IOHIDFloat;
@@ -26,274 +26,173 @@ IOHIDEventRef IOHIDServiceClientCopyEvent(IOHIDServiceClientRef service, int64_t
 CFTypeRef IOHIDServiceClientCopyProperty(IOHIDServiceClientRef service, CFStringRef property);
 IOHIDFloat IOHIDEventGetFloatValue(IOHIDEventRef event, int32_t field);
 
-typedef CFDictionaryRef (*FanitoCopyChannelsInGroup)(CFStringRef, CFStringRef, uint64_t, uint64_t, uint64_t);
-typedef IOReportSubscriptionRef (*FanitoCreateSubscription)(void *, CFMutableDictionaryRef, CFMutableDictionaryRef *, uint64_t, CFTypeRef);
-typedef CFDictionaryRef (*FanitoCreateSamples)(IOReportSubscriptionRef, CFMutableDictionaryRef, CFTypeRef);
-typedef CFStringRef (*FanitoChannelString)(CFDictionaryRef);
-typedef int64_t (*FanitoSimpleIntegerValue)(CFDictionaryRef, int32_t);
-
 typedef struct {
-    FanitoCopyChannelsInGroup copyChannelsInGroup;
-    FanitoCreateSubscription createSubscription;
-    FanitoCreateSamples createSamples;
-    FanitoChannelString channelGetGroup;
-    FanitoChannelString channelGetName;
-    FanitoChannelString channelGetUnit;
-    FanitoSimpleIntegerValue simpleGetIntegerValue;
-} FanitoIOReportFunctions;
+    IOHIDEventSystemClientRef client;
+    CFArrayRef services;
+    IOHIDServiceClientRef *cpuServices;
+    CFIndex cpuCount;
+    IOHIDServiceClientRef *gpuServices;
+    CFIndex gpuCount;
+} FanitoHIDTemperatureCache;
 
-static FanitoIOReportFunctions FanitoLoadIOReport(void) {
-    static FanitoIOReportFunctions functions;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        void *handle = dlopen(
-            "/usr/lib/libIOReport.dylib",
-            RTLD_LAZY | RTLD_LOCAL
-        );
-        if (handle == NULL) {
-            return;
-        }
-        functions.copyChannelsInGroup = dlsym(handle, "IOReportCopyChannelsInGroup");
-        functions.createSubscription = dlsym(handle, "IOReportCreateSubscription");
-        functions.createSamples = dlsym(handle, "IOReportCreateSamples");
-        functions.channelGetGroup = dlsym(handle, "IOReportChannelGetGroup");
-        functions.channelGetName = dlsym(handle, "IOReportChannelGetChannelName");
-        functions.channelGetUnit = dlsym(handle, "IOReportChannelGetUnitLabel");
-        functions.simpleGetIntegerValue = dlsym(handle, "IOReportSimpleGetIntegerValue");
-    });
-    return functions;
-}
-
-static BOOL FanitoHasAnyPrefix(NSString *name, NSArray<NSString *> *prefixes) {
-    for (NSString *prefix in prefixes) {
-        if ([name hasPrefix:prefix]) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-NSDictionary<NSString *, NSNumber *> *FanitoAppleSiliconTemperatureSensors(NSArray<NSString *> *namePrefixes) {
-    static IOHIDEventSystemClientRef client = NULL;
-    static CFArrayRef services = NULL;
-    static NSArray *names = nil;
+static const FanitoHIDTemperatureCache *FanitoGetHIDTemperatureCache(void) {
+    static FanitoHIDTemperatureCache cache;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSDictionary *matching = @{
             @"PrimaryUsagePage": @(0xff00),
             @"PrimaryUsage": @(0x0005),
         };
-        client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
-        if (client == NULL) {
+        cache.client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+        if (cache.client == NULL) {
             return;
         }
-        IOHIDEventSystemClientSetMatching(client, (__bridge CFDictionaryRef)matching);
-        services = IOHIDEventSystemClientCopyServices(client);
-        if (services == NULL) {
-            CFRelease(client);
-            client = NULL;
+        IOHIDEventSystemClientSetMatching(cache.client, (__bridge CFDictionaryRef)matching);
+        cache.services = IOHIDEventSystemClientCopyServices(cache.client);
+        if (cache.services == NULL) {
+            CFRelease(cache.client);
+            cache.client = NULL;
             return;
         }
 
-        NSMutableArray *loadedNames = [NSMutableArray arrayWithCapacity:(NSUInteger)CFArrayGetCount(services)];
-        for (CFIndex index = 0; index < CFArrayGetCount(services); index++) {
-            IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, index);
+        CFIndex total = CFArrayGetCount(cache.services);
+        IOHIDServiceClientRef *cpuList = total > 0 ? calloc((size_t)total, sizeof(IOHIDServiceClientRef)) : NULL;
+        IOHIDServiceClientRef *gpuList = total > 0 ? calloc((size_t)total, sizeof(IOHIDServiceClientRef)) : NULL;
+        CFIndex cpuCount = 0;
+        CFIndex gpuCount = 0;
+
+        for (CFIndex index = 0; index < total; index++) {
+            IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(cache.services, index);
             CFTypeRef property = IOHIDServiceClientCopyProperty(service, CFSTR("Product"));
             NSString *name = property == NULL ? nil : CFBridgingRelease(property);
-            [loadedNames addObject:name ?: NSNull.null];
+            if ([name isKindOfClass:NSString.class]) {
+                if (([name hasPrefix:@"pACC MTR Temp"] || [name hasPrefix:@"eACC MTR Temp"]) && cpuList != NULL) {
+                    cpuList[cpuCount++] = service;
+                } else if ([name hasPrefix:@"GPU MTR Temp"] && gpuList != NULL) {
+                    gpuList[gpuCount++] = service;
+                }
+            }
         }
-        names = loadedNames.copy;
+        cache.cpuServices = cpuList;
+        cache.cpuCount = cpuCount;
+        cache.gpuServices = gpuList;
+        cache.gpuCount = gpuCount;
     });
+    return &cache;
+}
 
-    if (services == NULL || names == nil) {
-        return nil;
+static double FanitoAverageHIDTemperature(IOHIDServiceClientRef *services, CFIndex count) {
+    if (services == NULL || count <= 0) {
+        return NAN;
     }
-
-    NSMutableDictionary<NSString *, NSNumber *> *result = [NSMutableDictionary dictionary];
-    for (CFIndex index = 0; index < CFArrayGetCount(services); index++) {
-        id name = names[(NSUInteger)index];
-        if (![name isKindOfClass:NSString.class] || !FanitoHasAnyPrefix(name, namePrefixes)) {
-            continue;
-        }
-
-        IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, index);
-        IOHIDEventRef event = IOHIDServiceClientCopyEvent(service, FanitoIOHIDEventTypeTemperature, 0, 0);
+    double sum = 0;
+    CFIndex valid = 0;
+    const int32_t field = FanitoIOHIDEventFieldBase(FanitoIOHIDEventTypeTemperature);
+    for (CFIndex index = 0; index < count; index++) {
+        IOHIDEventRef event = IOHIDServiceClientCopyEvent(services[index], FanitoIOHIDEventTypeTemperature, 0, 0);
         if (event == NULL) {
             continue;
         }
-        double value = IOHIDEventGetFloatValue(
-            event,
-            FanitoIOHIDEventFieldBase(FanitoIOHIDEventTypeTemperature)
-        );
+        double value = IOHIDEventGetFloatValue(event, field);
         CFRelease(event);
-        if (value >= 0 && value <= 110) {
-            result[name] = @(value);
+        if (value >= 10 && value <= 110) {
+            sum += value;
+            valid++;
         }
     }
-    return result.count == 0 ? nil : result;
+    return valid > 0 ? sum / (double)valid : NAN;
 }
 
-NSDictionary<NSString *, NSNumber *> *FanitoAppleSiliconEnergyCounters(void) {
-    FanitoIOReportFunctions functions = FanitoLoadIOReport();
-    if (functions.copyChannelsInGroup == NULL ||
-        functions.createSubscription == NULL ||
-        functions.createSamples == NULL ||
-        functions.channelGetGroup == NULL ||
-        functions.channelGetName == NULL ||
-        functions.channelGetUnit == NULL ||
-        functions.simpleGetIntegerValue == NULL) {
-        return nil;
+void FanitoAppleSiliconChipTemperatures(double *outCPUCelsius, double *outGPUCelsius) {
+    const FanitoHIDTemperatureCache *cache = FanitoGetHIDTemperatureCache();
+    if (outCPUCelsius != NULL) {
+        *outCPUCelsius = FanitoAverageHIDTemperature(cache->cpuServices, cache->cpuCount);
     }
-
-    static CFMutableDictionaryRef channels = NULL;
-    static IOReportSubscriptionRef subscription = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        CFDictionaryRef copied = functions.copyChannelsInGroup(CFSTR("Energy Model"), NULL, 0, 0, 0);
-        if (copied == NULL) {
-            return;
-        }
-        channels = CFDictionaryCreateMutableCopy(
-            kCFAllocatorDefault,
-            CFDictionaryGetCount(copied),
-            copied
-        );
-        CFRelease(copied);
-        if (channels == NULL || !CFDictionaryContainsKey(channels, CFSTR("IOReportChannels"))) {
-            return;
-        }
-        CFMutableDictionaryRef subscribedChannels = NULL;
-        subscription = functions.createSubscription(NULL, channels, &subscribedChannels, 0, NULL);
-        if (subscribedChannels != NULL) {
-            CFRelease(subscribedChannels);
-        }
-    });
-
-    if (channels == NULL || subscription == NULL) {
-        return nil;
+    if (outGPUCelsius != NULL) {
+        *outGPUCelsius = FanitoAverageHIDTemperature(cache->gpuServices, cache->gpuCount);
     }
-
-    CFDictionaryRef sample = functions.createSamples(subscription, channels, NULL);
-    if (sample == NULL) {
-        return nil;
-    }
-    NSDictionary *dictionary = CFBridgingRelease(sample);
-    NSArray *items = dictionary[@"IOReportChannels"];
-    if (![items isKindOfClass:NSArray.class]) {
-        return nil;
-    }
-
-    NSMutableDictionary<NSString *, NSNumber *> *result = [NSMutableDictionary dictionary];
-    for (id value in items) {
-        CFDictionaryRef channel = (__bridge CFDictionaryRef)value;
-        NSString *group = (__bridge NSString *)functions.channelGetGroup(channel);
-        NSString *name = (__bridge NSString *)functions.channelGetName(channel);
-        NSString *unit = (__bridge NSString *)functions.channelGetUnit(channel);
-        if (![group isEqualToString:@"Energy Model"] || name.length == 0 || unit.length == 0) {
-            continue;
-        }
-
-        double joules = (double)functions.simpleGetIntegerValue(channel, 0);
-        if ([unit isEqualToString:@"mJ"]) {
-            joules /= 1e3;
-        } else if ([unit isEqualToString:@"uJ"]) {
-            joules /= 1e6;
-        } else if ([unit isEqualToString:@"nJ"]) {
-            joules /= 1e9;
-        } else {
-            continue;
-        }
-
-        if ([name hasSuffix:@"CPU Energy"]) {
-            result[@"CPU"] = @(joules);
-        } else if ([name hasSuffix:@"GPU Energy"]) {
-            result[@"GPU"] = @(joules);
-        } else if ([name hasPrefix:@"ANE"]) {
-            result[@"ANE"] = @(joules);
-        } else if ([name hasPrefix:@"DRAM"]) {
-            result[@"RAM"] = @(joules);
-        } else if ([name hasPrefix:@"PCI"] && [name hasSuffix:@"Energy"]) {
-            result[@"PCI"] = @(joules);
-        }
-    }
-    return result.count == 0 ? nil : result;
 }
 
-NSDictionary<NSString *, id> *FanitoNVMeSMARTData(void) {
-    io_iterator_t iterator = IO_OBJECT_NULL;
-    kern_return_t matchingResult = IOServiceGetMatchingServices(
-        kIOMainPortDefault,
-        IOServiceMatching("IONVMeBlockStorageDevice"),
-        &iterator
+static IONVMeSMARTInterface **FanitoCreateNVMeSMARTInterface(io_service_t service) {
+    IOCFPlugInInterface **plugin = NULL;
+    SInt32 score = 0;
+    IOReturn pluginResult = IOCreatePlugInInterfaceForService(
+        service,
+        kIONVMeSMARTUserClientTypeID,
+        kIOCFPlugInInterfaceID,
+        &plugin,
+        &score
     );
-    if (matchingResult != KERN_SUCCESS) {
-        return nil;
+    if (pluginResult != kIOReturnSuccess || plugin == NULL) {
+        return NULL;
     }
+    IONVMeSMARTInterface **smart = NULL;
+    HRESULT queryResult = (*plugin)->QueryInterface(
+        plugin,
+        CFUUIDGetUUIDBytes(kIONVMeSMARTInterfaceID),
+        (LPVOID *)&smart
+    );
+    (*plugin)->Release(plugin);
+    if (queryResult != S_OK || smart == NULL) {
+        return NULL;
+    }
+    return smart;
+}
 
-    NSDictionary<NSString *, id> *result = nil;
-    io_service_t service = IOIteratorNext(iterator);
-    while (service != IO_OBJECT_NULL && result == nil) {
-        IOCFPlugInInterface **plugin = NULL;
-        SInt32 score = 0;
-        IOReturn pluginResult = IOCreatePlugInInterfaceForService(
-            service,
-            kIONVMeSMARTUserClientTypeID,
-            kIOCFPlugInInterfaceID,
-            &plugin,
-            &score
-        );
-        if (pluginResult == kIOReturnSuccess && plugin != NULL) {
-            IONVMeSMARTInterface **smart = NULL;
-            HRESULT queryResult = (*plugin)->QueryInterface(
-                plugin,
-                CFUUIDGetUUIDBytes(kIONVMeSMARTInterfaceID),
-                (LPVOID *)&smart
-            );
-            (*plugin)->Release(plugin);
+BOOL FanitoNVMeSMARTRead(double *outTemperatureCelsius, uint8_t *outCriticalWarning) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static IONVMeSMARTInterface **cachedSmart = NULL;
 
-            if (queryResult == S_OK && smart != NULL) {
-                NVMeSMARTData data = {0};
-                if ((*smart)->SMARTReadData(smart, &data) == kIOReturnSuccess) {
-                    NSDictionary *characteristics = CFBridgingRelease(
-                        IORegistryEntryCreateCFProperty(
-                            service,
-                            CFSTR("Device Characteristics"),
-                            kCFAllocatorDefault,
-                            0
-                        )
-                    );
-                    NSDictionary *features = CFBridgingRelease(
-                        IORegistryEntryCreateCFProperty(
-                            service,
-                            CFSTR("IOStorageFeatures"),
-                            kCFAllocatorDefault,
-                            0
-                        )
-                    );
-                    NSString *model = [characteristics[@"Product Name"] isKindOfClass:NSString.class]
-                        ? characteristics[@"Product Name"]
-                        : @"NVMe SSD";
-                    BOOL trimEnabled = [features[@"Unmap"] boolValue];
-                    double temperature = data.TEMPERATURE >= 273 ? (double)data.TEMPERATURE - 273.15 : 0;
-                    __uint128_t writtenBytes = (__uint128_t)data.DATA_UNITS_WRITTEN[0] * 512000;
-                    uint64_t clampedWrittenBytes = writtenBytes > UINT64_MAX
-                        ? UINT64_MAX
-                        : (uint64_t)writtenBytes;
+    NVMeSMARTData data = {0};
 
-                    result = @{
-                        @"model": model,
-                        @"smartStatus": data.CRITICAL_WARNING == 0 ? @"Verified" : @"Warning",
-                        @"trimEnabled": @(trimEnabled),
-                        @"temperatureCelsius": @(temperature),
-                        @"totalWrittenBytes": @(clampedWrittenBytes),
-                    };
-                }
-                (*smart)->Release(smart);
+    os_unfair_lock_lock(&lock);
+    if (cachedSmart != NULL) {
+        if ((*cachedSmart)->SMARTReadData(cachedSmart, &data) == kIOReturnSuccess) {
+            os_unfair_lock_unlock(&lock);
+            if (outTemperatureCelsius != NULL) {
+                *outTemperatureCelsius = data.TEMPERATURE >= 273 ? (double)data.TEMPERATURE - 273.15 : 0;
             }
+            if (outCriticalWarning != NULL) {
+                *outCriticalWarning = data.CRITICAL_WARNING;
+            }
+            return YES;
         }
-        IOObjectRelease(service);
-        service = IOIteratorNext(iterator);
+        (*cachedSmart)->Release(cachedSmart);
+        cachedSmart = NULL;
+    }
+    os_unfair_lock_unlock(&lock);
+
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IONVMeBlockStorageDevice"), &iterator) != KERN_SUCCESS) {
+        return NO;
+    }
+    BOOL found = NO;
+    io_service_t candidate = IOIteratorNext(iterator);
+    while (candidate != IO_OBJECT_NULL) {
+        IONVMeSMARTInterface **smart = FanitoCreateNVMeSMARTInterface(candidate);
+        if (smart != NULL) {
+            if ((*smart)->SMARTReadData(smart, &data) == kIOReturnSuccess) {
+                if (outTemperatureCelsius != NULL) {
+                    *outTemperatureCelsius = data.TEMPERATURE >= 273 ? (double)data.TEMPERATURE - 273.15 : 0;
+                }
+                if (outCriticalWarning != NULL) {
+                    *outCriticalWarning = data.CRITICAL_WARNING;
+                }
+                os_unfair_lock_lock(&lock);
+                if (cachedSmart != NULL) {
+                    (*cachedSmart)->Release(cachedSmart);
+                }
+                cachedSmart = smart;
+                os_unfair_lock_unlock(&lock);
+                found = YES;
+                IOObjectRelease(candidate);
+                break;
+            }
+            (*smart)->Release(smart);
+        }
+        IOObjectRelease(candidate);
+        candidate = IOIteratorNext(iterator);
     }
     IOObjectRelease(iterator);
-    return result;
+    return found;
 }

@@ -20,7 +20,7 @@ struct FanitoApp: App {
     var body: some Scene {
         let _ = appDelegate.configure(monitor: monitor, fanController: fanController) { openSettings() }
         MenuBarExtra {
-            ContentView(onOpenSettings: appDelegate.openSettings)
+            ContentView(visibility: monitor.visibility, onOpenSettings: appDelegate.openSettings)
                 .environmentObject(monitor)
                 .environmentObject(updates)
                 .environmentObject(fanController)

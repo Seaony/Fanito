@@ -25,8 +25,31 @@ struct MenuBarStatusLabel: View {
             .onAppear { updateOverlays() }
             .onChange(of: item) { updateOverlays() }
             .onChange(of: playback.isPaused) { updateOverlays() }
-            .onReceive(feed.$snapshot) { _ in
-                // renderer 是标签现在画着的；画的内容没变就只更新风扇图层
+            .onReceive(feed.$snapshot) { snapshot in
+                let shown = MenuBarValue(rawValue: shownValue) ?? .fanSpeed
+                let displayStyle = MenuBarDisplayStyle(rawValue: style) ?? .iconValue
+                let fanChoice = MenuBarFanValue(rawValue: fanValue) ?? .fastest
+                // 非图表模式下先比较纯文字，没变就不必重建 MenuBarGraphRenderer 测量字体宽度
+                if !displayStyle.showsGraph {
+                    let fanRPM = fanChoice.rpm(of: snapshot.power.fans)
+                    let nextText = MenuBarStrip.Item.text(
+                        shown, snapshot: snapshot, fanRPM: fanRPM, showsUnit: displayStyle == .value
+                    )
+                    if nextText == item.value && displayStyle == item.style {
+                        if displayStyle.showsIcon {
+                            let nextTurns = MenuBarFanSpeed.turnsPerSecond(rpm: fanRPM ?? 0)
+                            overlays.updateFanSpeed(
+                                renderer: renderer,
+                                turnsPerSecond: nextTurns,
+                                isPaused: playback.isPaused
+                            )
+                        }
+                        return
+                    }
+                    redraws &+= 1
+                    return
+                }
+                // 图表模式：只有绘制内容变化时才刷新标签
                 let next = MenuBarGraphRenderer(item: currentItem())
                 if next.drawing != renderer.drawing {
                     redraws &+= 1
@@ -81,7 +104,7 @@ struct MenuBarStrip: View {
             monitor: SystemMonitor, language: AppLanguage
         ) {
             let snapshot = monitor.snapshot
-            let fanRPM = fanValue.rpm(snapshot.power.fans.map(\.revolutionsPerMinute))
+            let fanRPM = fanValue.rpm(of: snapshot.power.fans)
             name = shown.title(language: language)
             value = Self.text(shown, snapshot: snapshot, fanRPM: fanRPM, showsUnit: style == .value)
             self.style = style
@@ -90,7 +113,7 @@ struct MenuBarStrip: View {
         }
 
         /// 转速只在「只显示数值」时带上 rpm，其余有图标或图表说明是什么
-        private static func text(_ shown: MenuBarValue, snapshot: SystemSnapshot, fanRPM: Double?, showsUnit: Bool) -> String {
+        static func text(_ shown: MenuBarValue, snapshot: SystemSnapshot, fanRPM: Double?, showsUnit: Bool) -> String {
             switch shown {
             case .fanSpeed: fanRPM.map { "\(Int($0.rounded()))" + (showsUnit ? " rpm" : "") } ?? "—"
             case .power: snapshot.power.systemLoadWatts.map { "\(Int($0.rounded())) W" } ?? "—"
@@ -109,7 +132,8 @@ struct MenuBarStrip: View {
 
         /// 温度取 CPU、GPU 较高者，和强冷曲线用的温度来源一致
         private static func hotterChip(_ cpu: Double?, _ gpu: Double?) -> Double? {
-            [cpu, gpu].compactMap { $0 }.max()
+            if let cpu, let gpu { return max(cpu, gpu) }
+            return cpu ?? gpu
         }
     }
 
@@ -160,6 +184,21 @@ private struct MenuBarGraphRenderer {
         accessibilityLabel = "\(item.name) \(item.value)"
         let width = graphicWidth + (graphicWidth > 0 ? Self.graphTextSpacing : 0) + textSize.width
         size = NSSize(width: max(1, ceil(width)), height: 16)
+    }
+
+    private init(copying other: MenuBarGraphRenderer, fanTurnsPerSecond: Double) {
+        size = other.size
+        fanPlacement = MenuBarFanPlacement(symbol: MenuBarIcon.fanSymbol, origin: 0, turnsPerSecond: fanTurnsPerSecond)
+        accessibilityLabel = other.accessibilityLabel
+        graph = other.graph
+        showsIcon = other.showsIcon
+        graphicWidth = other.graphicWidth
+        text = other.text
+        textSize = other.textSize
+    }
+
+    func withFanTurnsPerSecond(_ turnsPerSecond: Double) -> MenuBarGraphRenderer {
+        MenuBarGraphRenderer(copying: self, fanTurnsPerSecond: turnsPerSecond)
     }
 
     /// 决定标签图片长什么样的全部数据；图表只算画出来的那几个点，风扇转速只影响动画图层，都不多算
@@ -243,6 +282,8 @@ private final class MenuBarStatusOverlays {
     private weak var button: NSStatusBarButton?
     private var views: [ObjectIdentifier: MenuBarFanOverlayView] = [:]
     private var pendingUpdate: DispatchWorkItem?
+    private var lastAppliedTurnsPerSecond: Double?
+    private var lastAppliedPaused: Bool?
 
     func ownsButton(in window: NSWindow?) -> Bool {
         guard let window else { return false }
@@ -259,9 +300,19 @@ private final class MenuBarStatusOverlays {
         DispatchQueue.main.async(execute: work)
     }
 
+    /// 仅风扇转速变化时对比真实已成功挂载的转速；尚未挂载成功时照常重试
+    func updateFanSpeed(renderer: MenuBarGraphRenderer, turnsPerSecond: Double, isPaused: Bool) {
+        guard views.isEmpty || lastAppliedTurnsPerSecond != turnsPerSecond || lastAppliedPaused != isPaused else {
+            return
+        }
+        update(renderer.withFanTurnsPerSecond(turnsPerSecond), isPaused: isPaused)
+    }
+
     func removeAll() {
         pendingUpdate?.cancel()
         pendingUpdate = nil
+        lastAppliedTurnsPerSecond = nil
+        lastAppliedPaused = nil
         views.values.forEach { $0.removeFromSuperview() }
         views.removeAll()
     }
@@ -312,6 +363,8 @@ private final class MenuBarStatusOverlays {
                 ? .activeMenuBar : .inactiveMenuBar
             overlay.update(renderer.fanPlacement, isPaused: isPaused, surface: surface)
         }
+        lastAppliedTurnsPerSecond = renderer.fanPlacement?.turnsPerSecond
+        lastAppliedPaused = isPaused
     }
 
     private static func statusButton(in view: NSView) -> NSStatusBarButton? {

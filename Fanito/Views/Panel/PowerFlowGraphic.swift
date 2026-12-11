@@ -34,6 +34,21 @@ struct PowerFlowGraphic: View {
     private static let period = 2.8
     private static let iconY: CGFloat = 7
     private static let labelY: CGFloat = 19.5
+    private static let solidStroke = StrokeStyle(lineWidth: 1.5, lineCap: .round)
+    private static let dashedStroke = StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [3, 3])
+    private static let chevronStroke = StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+    private static let chevronPath: Path = {
+        var path = Path()
+        path.move(to: CGPoint(x: -3, y: -3))
+        path.addLine(to: CGPoint(x: 0.5, y: 0))
+        path.addLine(to: CGPoint(x: -3, y: 3))
+        return path
+    }()
+    private static let haloCirclePath = Path(ellipseIn: CGRect(x: -6.5, y: -6.5, width: 13, height: 13))
+    private static let corePath = Path(ellipseIn: CGRect(x: -3, y: -1.1, width: 6, height: 2.2))
+
+    @MainActor
+    private static var cachedHalfWidths: [String: CGFloat] = [:]
 
     var body: some View {
         GeometryReader { proxy in
@@ -41,13 +56,26 @@ struct PowerFlowGraphic: View {
             let wires = links.indices.map { wire(index: $0, xs: xs) }
             let animating = isVisible && !reduceMotion && links.contains { $0.direction != 0 }
             ZStack(alignment: .topLeading) {
+                // 静态连线、箭头和非主节点图标只随数据变化重画，不进 120Hz 动画循环
+                Canvas { canvas, _ in drawStaticWires(&canvas, wires: wires) }
+                ForEach(nodes.indices, id: \.self) { index in
+                    if !nodes[index].isMain {
+                        icon(nodes[index], glow: 0)
+                            .position(x: xs[index], y: Self.iconY)
+                    }
+                }
+                // 只有光点和主节点到达高亮需要随时间驱动
                 TimelineView(.animation(paused: !animating)) { context in
                     let time = animating ? context.date.timeIntervalSinceReferenceDate : nil
                     ZStack(alignment: .topLeading) {
-                        Canvas { canvas, _ in draw(&canvas, wires: wires, time: time) }
+                        if let time {
+                            Canvas { canvas, _ in drawPulses(&canvas, wires: wires, time: time) }
+                        }
                         ForEach(nodes.indices, id: \.self) { index in
-                            icon(nodes[index], glow: nodes[index].isMain ? arrivalGlow(time: time) : 0)
-                                .position(x: xs[index], y: Self.iconY)
+                            if nodes[index].isMain {
+                                icon(nodes[index], glow: arrivalGlow(time: time))
+                                    .position(x: xs[index], y: Self.iconY)
+                            }
                         }
                     }
                 }
@@ -67,7 +95,7 @@ struct PowerFlowGraphic: View {
         Image(systemName: node.symbol)
             .font(.system(size: node.symbolSize, weight: .medium))
             .foregroundStyle(node.iconColor)
-            .shadow(color: FanitoPalette.foreground.opacity(0.9 * glow), radius: 3)
+            .shadow(color: glow > 0.01 ? FanitoPalette.foreground.opacity(0.9 * glow) : .clear, radius: 3)
             .fixedSize()
     }
 
@@ -85,12 +113,19 @@ struct PowerFlowGraphic: View {
 
     private struct Wire {
         let start, control1, control2, end: CGPoint
+        let path: Path
+        let endAngle: CGFloat
 
-        var path: Path {
-            var path = Path()
-            path.move(to: start)
-            path.addCurve(to: end, control1: control1, control2: control2)
-            return path
+        init(start: CGPoint, control1: CGPoint, control2: CGPoint, end: CGPoint) {
+            self.start = start
+            self.control1 = control1
+            self.control2 = control2
+            self.end = end
+            var p = Path()
+            p.move(to: start)
+            p.addCurve(to: end, control1: control1, control2: control2)
+            self.path = p
+            self.endAngle = atan2(3 * (end.y - control2.y), 3 * (end.x - control2.x))
         }
 
         func point(at t: CGFloat) -> CGPoint {
@@ -131,36 +166,40 @@ struct PowerFlowGraphic: View {
             : Wire(start: left, control1: c1, control2: c2, end: right)
     }
 
+    @MainActor
     private static func halfWidth(_ node: Node) -> CGFloat {
+        let cacheKey = "\(node.symbol)_\(node.symbolSize)"
+        if let cached = cachedHalfWidths[cacheKey] { return cached }
         let configuration = NSImage.SymbolConfiguration(pointSize: node.symbolSize, weight: .medium)
         let image = NSImage(systemSymbolName: node.symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(configuration)
-        return (image?.size.width ?? node.symbolSize) / 2
+        let result = (image?.size.width ?? node.symbolSize) / 2
+        cachedHalfWidths[cacheKey] = result
+        return result
     }
 
-    private func draw(_ canvas: inout GraphicsContext, wires: [Wire], time: Double?) {
+    private func drawStaticWires(_ canvas: inout GraphicsContext, wires: [Wire]) {
         for (index, wire) in wires.enumerated() {
             let link = links[index]
             guard link.direction != 0 else {
-                canvas.stroke(wire.path, with: .color(FanitoPalette.foreground.opacity(0.16)),
-                              style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [3, 3]))
+                canvas.stroke(wire.path, with: .color(FanitoPalette.foreground.opacity(0.16)), style: Self.dashedStroke)
                 continue
             }
-            canvas.stroke(wire.path, with: .color(link.color), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            canvas.stroke(wire.path, with: .color(link.color), style: Self.solidStroke)
 
             // 箭头顺着线末端的走向
             var head = canvas
             head.translateBy(x: wire.end.x, y: wire.end.y)
-            head.rotate(by: .radians(wire.angle(at: 1)))
-            var chevron = Path()
-            chevron.move(to: CGPoint(x: -3, y: -3))
-            chevron.addLine(to: CGPoint(x: 0.5, y: 0))
-            chevron.addLine(to: CGPoint(x: -3, y: 3))
-            head.stroke(chevron, with: .color(link.color),
-                        style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            head.rotate(by: .radians(wire.endAngle))
+            head.stroke(Self.chevronPath, with: .color(link.color), style: Self.chevronStroke)
+        }
+    }
 
-            // 光点：前半个周期从起点加速跑到终点，到了就淡出；两根线错开 0.35 秒
-            guard let time else { continue }
+    private func drawPulses(_ canvas: inout GraphicsContext, wires: [Wire], time: Double) {
+        let haloStrength = colorScheme == .dark ? 0.85 : 0.22
+        for (index, wire) in wires.enumerated() {
+            let link = links[index]
+            guard link.direction != 0 else { continue }
             let phase = Self.phase(time: time, index: index)
             let fade = phase < 0.08 ? phase / 0.08 : phase < 0.5 ? 1 : phase < 0.58 ? 1 - (phase - 0.5) / 0.08 : 0
             guard fade > 0 else { continue }
@@ -169,13 +208,20 @@ struct PowerFlowGraphic: View {
             var spot = canvas
             spot.translateBy(x: point.x, y: point.y)
             spot.rotate(by: .radians(wire.angle(at: t)))
-            // 浅色下柔光是深色的，调淡，免得像一团黑
-            var halo = spot
-            halo.addFilter(.blur(radius: 1.4))
-            halo.opacity = fade * (colorScheme == .dark ? 1 : 0.22)
-            halo.fill(Path(ellipseIn: CGRect(x: -5.5, y: -2.6, width: 11, height: 5.2)), with: .color(link.pulse))
             spot.opacity = fade
-            spot.fill(Path(ellipseIn: CGRect(x: -3, y: -1.1, width: 6, height: 2.2)), with: .color(link.pulse))
+            // 先按椭圆纵横比缩放再绘圆形径向渐变，上下沿同样平滑淡出到 0，避免离屏高斯模糊
+            var halo = spot
+            halo.scaleBy(x: 1, y: 0.5)
+            let haloGradient = Gradient(stops: [
+                .init(color: link.pulse.opacity(haloStrength), location: 0),
+                .init(color: link.pulse.opacity(haloStrength * 0.45), location: 0.48),
+                .init(color: link.pulse.opacity(0), location: 1),
+            ])
+            halo.fill(
+                Self.haloCirclePath,
+                with: .radialGradient(haloGradient, center: .zero, startRadius: 0, endRadius: 6.5)
+            )
+            spot.fill(Self.corePath, with: .color(link.pulse))
         }
     }
 
@@ -188,12 +234,15 @@ struct PowerFlowGraphic: View {
     /// 往电脑跑的光点到达时，电脑图标亮一下：先快速亮起，再慢慢暗下去
     private func arrivalGlow(time: Double?) -> Double {
         guard let time else { return 0 }
-        return links.indices.map { index -> Double in
+        var best = 0.0
+        for index in links.indices {
             let intoMain = index == 0 ? links[index].direction > 0 : links[index].direction < 0
-            guard intoMain else { return 0 }
+            guard intoMain else { continue }
             let phase = Self.phase(time: time, index: index)
-            if phase < 0.48 || phase > 0.72 { return 0 }
-            return phase < 0.56 ? (phase - 0.48) / 0.08 : 1 - (phase - 0.56) / 0.16
-        }.max() ?? 0
+            if phase < 0.48 || phase > 0.72 { continue }
+            let value = phase < 0.56 ? (phase - 0.48) / 0.08 : 1 - (phase - 0.56) / 0.16
+            if value > best { best = value }
+        }
+        return best
     }
 }

@@ -55,12 +55,45 @@ nonisolated final class SMCSensorReader {
         )
     }
 
-    private struct Value {
-        let type: String
-        let bytes: [UInt8]
+    private struct CachedKeyInfo {
+        let dataSize: IOByteCount32
+        let dataType: UInt32
     }
 
+    private enum DataTypeCode {
+        static let ui8: UInt32  = 0x7569_3820 // "ui8 "
+        static let ui16: UInt32 = 0x7569_3136 // "ui16"
+        static let ui32: UInt32 = 0x7569_3332 // "ui32"
+        static let sp1e: UInt32 = 0x7370_3165 // "sp1e"
+        static let sp3c: UInt32 = 0x7370_3363 // "sp3c"
+        static let sp4b: UInt32 = 0x7370_3462 // "sp4b"
+        static let sp5a: UInt32 = 0x7370_3561 // "sp5a"
+        static let sp69: UInt32 = 0x7370_3639 // "sp69"
+        static let sp78: UInt32 = 0x7370_3738 // "sp78"
+        static let sp87: UInt32 = 0x7370_3837 // "sp87"
+        static let sp96: UInt32 = 0x7370_3936 // "sp96"
+        static let spa5: UInt32 = 0x7370_6135 // "spa5"
+        static let spb4: UInt32 = 0x7370_6234 // "spb4"
+        static let spf0: UInt32 = 0x7370_6630 // "spf0"
+        static let fpe2: UInt32 = 0x6670_6532 // "fpe2"
+        static let flt: UInt32  = 0x666c_7420 // "flt "
+    }
+
+    private static let smcKeyNotFoundResult: UInt8 = 0x84
+    /// 核心风扇计数/转速键不永久记为不存在，避免睡眠唤醒瞬态误判
+    private static let coreFanKeys: Set<UInt32> = {
+        var keys: Set<UInt32> = [0x464e_756d] // "FNum"
+        for i in 0..<8 {
+            keys.insert(fanKeyCode(index: i, third: UInt8(ascii: "A"), fourth: UInt8(ascii: "c")))
+        }
+        return keys
+    }()
+
     private var connection: io_connect_t = 0
+    /// 每个 SMC 键的 dataSize/dataType 是固件常量，缓存后省掉一半内核调用
+    private var keyInfoCache: [UInt32: CachedKeyInfo] = [:]
+    /// 固件明确返回 kSMCKeyNotFound (0x84) 的键在本机不存在，避免反复试探
+    private var missingKeys: Set<UInt32> = []
 
     init() {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
@@ -78,69 +111,114 @@ nonisolated final class SMCSensorReader {
         }
     }
 
-    func value(for key: String) -> Double? {
-        guard let value = read(key), !value.bytes.isEmpty else { return nil }
-        let bytes = value.bytes
+    static func fourCharacterCode(_ string: String) -> UInt32? {
+        let utf8 = string.utf8
+        guard utf8.count == 4 else { return nil }
+        var code: UInt32 = 0
+        for byte in utf8 {
+            code = (code << 8) | UInt32(byte)
+        }
+        return code
+    }
 
-        switch value.type {
-        case "ui8 ":
-            return Double(bytes[0])
-        case "ui16" where bytes.count >= 2:
-            return Double(unsigned16(bytes))
-        case "ui32" where bytes.count >= 4:
-            return Double(unsigned32(bytes))
-        case "sp1e" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 16_384
-        case "sp3c" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 4_096
-        case "sp4b" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 2_048
-        case "sp5a" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 1_024
-        case "sp69" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 512
-        case "sp78" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 256
-        case "sp87" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 128
-        case "sp96" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 64
-        case "spa5" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 32
-        case "spb4" where bytes.count >= 2:
-            return Double(signed16(bytes)) / 16
-        case "spf0" where bytes.count >= 2:
-            return Double(signed16(bytes))
-        case "fpe2" where bytes.count >= 2:
-            return Double((Int(bytes[0]) << 6) + (Int(bytes[1]) >> 2))
-        case "flt " where bytes.count >= 4:
-            let float = bytes.withUnsafeBytes { raw in
-                raw.loadUnaligned(as: Float.self)
+    static func fanKeyCode(index: Int, third: UInt8, fourth: UInt8) -> UInt32 {
+        (UInt32(UInt8(ascii: "F")) << 24)
+            | (UInt32(UInt8(ascii: "0") + UInt8(index)) << 16)
+            | (UInt32(third) << 8)
+            | UInt32(fourth)
+    }
+
+    func value(for key: String) -> Double? {
+        guard let keyCode = Self.fourCharacterCode(key) else { return nil }
+        return value(forKeyCode: keyCode)
+    }
+
+    func value(forKeyCode keyCode: UInt32) -> Double? {
+        guard connection != 0, !missingKeys.contains(keyCode) else { return nil }
+
+        if let cached = keyInfoCache[keyCode] {
+            if let decoded = readBytes(keyCode: keyCode, info: cached) {
+                return decoded
             }
-            return Double(float)
-        default:
+            // 罕见情况下缓存失效，清掉重查一次 keyInfo
+            keyInfoCache.removeValue(forKey: keyCode)
+        }
+
+        guard let info = readKeyInfo(keyCode: keyCode) else { return nil }
+        keyInfoCache[keyCode] = info
+        return readBytes(keyCode: keyCode, info: info)
+    }
+
+    private func readKeyInfo(keyCode: UInt32) -> CachedKeyInfo? {
+        var input = KeyData()
+        var output = KeyData()
+        input.key = keyCode
+        input.data8 = Command.readKeyInfo.rawValue
+        guard call(&input, output: &output) == kIOReturnSuccess else { return nil }
+        if output.result == Self.smcKeyNotFoundResult {
+            if !Self.coreFanKeys.contains(keyCode) {
+                missingKeys.insert(keyCode)
+            }
             return nil
+        }
+        guard output.result == 0 else { return nil }
+        let size = Int(output.keyInfo.dataSize)
+        guard size > 0, size <= 32 else { return nil }
+        return CachedKeyInfo(dataSize: output.keyInfo.dataSize, dataType: output.keyInfo.dataType)
+    }
+
+    private func readBytes(keyCode: UInt32, info: CachedKeyInfo) -> Double? {
+        var input = KeyData()
+        var output = KeyData()
+        input.key = keyCode
+        input.keyInfo.dataSize = info.dataSize
+        input.data8 = Command.readBytes.rawValue
+        guard call(&input, output: &output) == kIOReturnSuccess, output.result == 0 else { return nil }
+
+        let size = Int(info.dataSize)
+        return withUnsafeBytes(of: &output.bytes) { raw in
+            Self.decode(raw, size: size, type: info.dataType)
         }
     }
 
-    private func read(_ key: String) -> Value? {
-        guard connection != 0, key.utf8.count == 4 else { return nil }
-
-        var input = KeyData()
-        var output = KeyData()
-        input.key = fourCharacterCode(key)
-        input.data8 = Command.readKeyInfo.rawValue
-        guard call(&input, output: &output) == kIOReturnSuccess, output.result == 0 else { return nil }
-
-        let size = Int(output.keyInfo.dataSize)
-        guard size > 0, size <= 32 else { return nil }
-        let type = string(from: output.keyInfo.dataType)
-
-        input.keyInfo.dataSize = output.keyInfo.dataSize
-        input.data8 = Command.readBytes.rawValue
-        guard call(&input, output: &output) == kIOReturnSuccess, output.result == 0 else { return nil }
-        let bytes = withUnsafeBytes(of: &output.bytes) { Array($0.prefix(size)) }
-        return Value(type: type, bytes: bytes)
+    private static func decode(_ raw: UnsafeRawBufferPointer, size: Int, type: UInt32) -> Double? {
+        guard size > 0 else { return nil }
+        switch type {
+        case DataTypeCode.ui8:
+            return Double(raw[0])
+        case DataTypeCode.ui16 where size >= 2:
+            return Double(unsigned16(raw))
+        case DataTypeCode.ui32 where size >= 4:
+            return Double(unsigned32(raw))
+        case DataTypeCode.sp1e where size >= 2:
+            return Double(signed16(raw)) / 16_384
+        case DataTypeCode.sp3c where size >= 2:
+            return Double(signed16(raw)) / 4_096
+        case DataTypeCode.sp4b where size >= 2:
+            return Double(signed16(raw)) / 2_048
+        case DataTypeCode.sp5a where size >= 2:
+            return Double(signed16(raw)) / 1_024
+        case DataTypeCode.sp69 where size >= 2:
+            return Double(signed16(raw)) / 512
+        case DataTypeCode.sp78 where size >= 2:
+            return Double(signed16(raw)) / 256
+        case DataTypeCode.sp87 where size >= 2:
+            return Double(signed16(raw)) / 128
+        case DataTypeCode.sp96 where size >= 2:
+            return Double(signed16(raw)) / 64
+        case DataTypeCode.spa5 where size >= 2:
+            return Double(signed16(raw)) / 32
+        case DataTypeCode.spb4 where size >= 2:
+            return Double(signed16(raw)) / 16
+        case DataTypeCode.spf0 where size >= 2:
+            return Double(signed16(raw))
+        case DataTypeCode.fpe2 where size >= 2:
+            return Double((Int(raw[0]) << 6) + (Int(raw[1]) >> 2))
+        case DataTypeCode.flt where size >= 4:
+            return Double(raw.loadUnaligned(as: Float.self))
+        default:
+            return nil
+        }
     }
 
     private func call(_ input: inout KeyData, output: inout KeyData) -> kern_return_t {
@@ -155,34 +233,20 @@ nonisolated final class SMCSensorReader {
         )
     }
 
-    private func fourCharacterCode(_ string: String) -> UInt32 {
-        string.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
-    }
-
-    private func string(from value: UInt32) -> String {
-        let bytes = [
-            UInt8((value >> 24) & 0xff),
-            UInt8((value >> 16) & 0xff),
-            UInt8((value >> 8) & 0xff),
-            UInt8(value & 0xff),
-        ]
-        return String(bytes: bytes, encoding: .ascii) ?? ""
-    }
-
-    private func unsigned16(_ bytes: [UInt8]) -> UInt16 {
-        (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
+    private static func unsigned16(_ raw: UnsafeRawBufferPointer) -> UInt16 {
+        (UInt16(raw[0]) << 8) | UInt16(raw[1])
     }
 
     /// The `sp*` SMC types are signed fixed-point; reading them as unsigned turns a
     /// negative reading into a very large positive one.
-    private func signed16(_ bytes: [UInt8]) -> Int16 {
-        Int16(bitPattern: unsigned16(bytes))
+    private static func signed16(_ raw: UnsafeRawBufferPointer) -> Int16 {
+        Int16(bitPattern: unsigned16(raw))
     }
 
-    private func unsigned32(_ bytes: [UInt8]) -> UInt32 {
-        (UInt32(bytes[0]) << 24)
-            | (UInt32(bytes[1]) << 16)
-            | (UInt32(bytes[2]) << 8)
-            | UInt32(bytes[3])
+    private static func unsigned32(_ raw: UnsafeRawBufferPointer) -> UInt32 {
+        (UInt32(raw[0]) << 24)
+            | (UInt32(raw[1]) << 16)
+            | (UInt32(raw[2]) << 8)
+            | UInt32(raw[3])
     }
 }

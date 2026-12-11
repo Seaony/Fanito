@@ -92,10 +92,10 @@ struct AboutSettings: View {
         let report = """
         Fanito \(version) (\(build))
         \(FanitoSystemInfo.description(language: language))
-        \(FanitoLocalization.string("Host")): \(snapshot.host.name)
+        \(FanitoLocalization.string("Host")): \(SystemSampler.computerName())
         CPU: \(Int(snapshot.cpu.total.rounded()))%
         \(FanitoLocalization.string("Memory")): \(Int(snapshot.memory.usedPercent.rounded()))%
-        \(FanitoLocalization.string("Volumes")): \(snapshot.volumes.count)
+        \(FanitoLocalization.string("Volumes")): \(SystemSampler.mountedVolumeCount())
         \(FanitoLocalization.string("Generated")): \(Date.now.formatted(.dateTime.year().month().day().hour().minute().second().locale(language.locale)))
         """
         do {

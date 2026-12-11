@@ -8,8 +8,8 @@ private enum PanelSizing {
 }
 
 struct ContentView: View {
+    var visibility: PanelVisibilityState = PanelVisibilityState()
     var onOpenSettings: () -> Void = {}
-    @EnvironmentObject private var monitor: SystemMonitor
     @State private var headerHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
     @State private var contentHeight: CGFloat = 560
@@ -38,7 +38,7 @@ struct ContentView: View {
             }
             .frame(height: scrollHeight)
 
-            PanelFooter(onOpenSettings: onOpenSettings)
+            PanelFooter(visibility: visibility, onOpenSettings: onOpenSettings)
                 .padding(.horizontal, PanelSizing.horizontalPadding)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
         }

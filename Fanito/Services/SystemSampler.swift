@@ -1,53 +1,106 @@
 import Darwin
-import CoreGraphics
-import CoreWLAN
 import Foundation
 import IOKit
 import IOKit.ps
-import Metal
 import SystemConfiguration
 
 actor SystemSampler {
+    /// 可选底层探针（仅单元测试注入故障/恢复路径，生产路径为 nil 零额外开销）
+    struct Probes: Sendable {
+        var now: (@Sendable () -> Date)?
+        var createDynamicStore: (@Sendable () -> AnyObject?)?
+        var readPrimaryInterfaceName: (@Sendable (AnyObject) -> String?)?
+        var resolveInterfaceIndex: (@Sendable (String) -> UInt32)?
+        var readInterfaceBytes: (@Sendable (UInt32) -> (received: UInt64, sent: UInt64)?)?
+        var matchBatteryService: (@Sendable () -> io_service_t)?
+        var readBatteryTelemetry: (@Sendable (io_service_t) -> PowerUsage?)?
+        var matchGPUServices: (@Sendable () -> [io_service_t]?)?
+        var readGPUUtilization: (@Sendable (io_service_t) -> Double?)?
+
+        init(
+            now: (@Sendable () -> Date)? = nil,
+            createDynamicStore: (@Sendable () -> AnyObject?)? = nil,
+            readPrimaryInterfaceName: (@Sendable (AnyObject) -> String?)? = nil,
+            resolveInterfaceIndex: (@Sendable (String) -> UInt32)? = nil,
+            readInterfaceBytes: (@Sendable (UInt32) -> (received: UInt64, sent: UInt64)?)? = nil,
+            matchBatteryService: (@Sendable () -> io_service_t)? = nil,
+            readBatteryTelemetry: (@Sendable (io_service_t) -> PowerUsage?)? = nil,
+            matchGPUServices: (@Sendable () -> [io_service_t]?)? = nil,
+            readGPUUtilization: (@Sendable (io_service_t) -> Double?)? = nil
+        ) {
+            self.now = now
+            self.createDynamicStore = createDynamicStore
+            self.readPrimaryInterfaceName = readPrimaryInterfaceName
+            self.resolveInterfaceIndex = resolveInterfaceIndex
+            self.readInterfaceBytes = readInterfaceBytes
+            self.matchBatteryService = matchBatteryService
+            self.readBatteryTelemetry = readBatteryTelemetry
+            self.matchGPUServices = matchGPUServices
+            self.readGPUUtilization = readGPUUtilization
+        }
+    }
+
     private struct HostIdentity {
-        let name: String
-        let model: String
-        let chip: String
-        let operatingSystem: String
-        let kernel: String
-        let processorCount: Int
-        let efficiencyCores: [Int]
+        let details: HostDetails
+        let isM3: Bool
+        let isIntel: Bool
     }
 
     private struct CPUTicks {
-        let user: UInt64
-        let system: UInt64
-        let idle: UInt64
-        let nice: UInt64
-
-        var total: UInt64 { user + system + idle + nice }
+        var user: UInt64
+        var system: UInt64
+        var idle: UInt64
+        var nice: UInt64
     }
 
-    private struct NetworkMetadata {
-        let primaryInterfaceName: String?
-        let gateway: String?
-        let proxy: NetworkProxyUsage?
-        let interfaceKinds: [String: String]
-        let wifi: WiFiUsage?
+    private struct FanKeyCodes {
+        let actual: UInt32
+        let minimum: UInt32
+        let maximum: UInt32
+        let target: UInt32
+        let modeLower: UInt32
+        let modeUpper: UInt32
+
+        init(index: Int) {
+            actual = SMCSensorReader.fanKeyCode(index: index, third: UInt8(ascii: "A"), fourth: UInt8(ascii: "c"))
+            minimum = SMCSensorReader.fanKeyCode(index: index, third: UInt8(ascii: "M"), fourth: UInt8(ascii: "n"))
+            maximum = SMCSensorReader.fanKeyCode(index: index, third: UInt8(ascii: "M"), fourth: UInt8(ascii: "x"))
+            target = SMCSensorReader.fanKeyCode(index: index, third: UInt8(ascii: "T"), fourth: UInt8(ascii: "g"))
+            modeLower = SMCSensorReader.fanKeyCode(index: index, third: UInt8(ascii: "m"), fourth: UInt8(ascii: "d"))
+            modeUpper = SMCSensorReader.fanKeyCode(index: index, third: UInt8(ascii: "M"), fourth: UInt8(ascii: "d"))
+        }
     }
 
-    private struct GPUHardwareMetadata {
-        let name: String?
-        let vendor: String?
-        let coreCount: Int?
-        let metalSupport: String?
-        let mainDisplayResolution: String?
-        let mainDisplayDiagonalInches: Double?
-        let mainDisplayRefreshRateHertz: Double?
+    private static let fanNumKey: UInt32 = 0x464e_756d // "FNum"
+    private static let fanForceTestKey: UInt32 = 0x4674_7374 // "Ftst"
+    private static let fanKeys: [FanKeyCodes] = (0..<8).map(FanKeyCodes.init)
+    private static let physicalMemoryBytes = ProcessInfo.processInfo.physicalMemory
+    private static let kernelPageSize = UInt64(vm_kernel_page_size)
+
+    private static let m3CPUKeyCodes: [UInt32] = [
+        "Te05", "Te0L", "Te0P", "Te0S",
+        "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D", "Tf0E",
+        "Tf44", "Tf49", "Tf4A", "Tf4B", "Tf4D", "Tf4E",
+    ].compactMap(SMCSensorReader.fourCharacterCode)
+    private static let m3GPUKeyCodes: [UInt32] = [
+        "Tf14", "Tf18", "Tf19", "Tf1A", "Tf24", "Tf28", "Tf29", "Tf2A",
+    ].compactMap(SMCSensorReader.fourCharacterCode)
+    private static let intelCoreKeyCodes: [UInt32] = (0..<10).compactMap {
+        SMCSensorReader.fourCharacterCode("TC\($0)C")
     }
+    private static let intelPackageKeyCodes: [UInt32] = [
+        "TC0D", "TC0E", "TC0F", "TC0H", "TC0P", "TCAD",
+    ].compactMap(SMCSensorReader.fourCharacterCode)
+    private static let intelGPUKeyCodes: [UInt32] = [
+        "TCGC", "TG0D", "TGDD", "TG0H", "TG0P",
+    ].compactMap(SMCSensorReader.fourCharacterCode)
+
+    private let probes: Probes?
 
     private var previousCPUTicks: [CPUTicks] = []
     private var previousNetworkBytes: (
         interfaceName: String?,
+        interfaceIndex: UInt32,
         received: UInt64,
         sent: UInt64,
         date: Date
@@ -55,29 +108,36 @@ actor SystemSampler {
     private var previousDiskCounters: (
         readBytes: UInt64,
         writtenBytes: UInt64,
-        readOperations: UInt64,
-        writeOperations: UInt64,
         date: Date
     )?
-    private var previousEnergyCounters: (values: [String: Double], date: Date)?
     private let smcReader = SMCSensorReader()
 
+    // 持久化复用有效系统句柄；仅缓存成功结果，首次失败会在后续刷新时重试
+    private var dynamicStore: SCDynamicStore?
+    private var probeDynamicStore: AnyObject?
+    private var networkBuffer = [UInt8](repeating: 0, count: 4096)
+    private var primaryInterfaceName: String?
+    private var primaryInterfaceIndex: UInt32 = 0
+
+    private var blockStorageServices: [io_service_t] = []
+    private var gpuAcceleratorServices: [io_service_t] = []
+    private var batteryService: io_service_t = 0
+    private var batteryPackService: io_service_t = 0
+    private var batteryUsesPackTemperature = false
+
     private var hostIdentity: HostIdentity?
-    private var gpuDevices: [GPUDeviceInfo] = []
-    private var didLoadGPUDevices = false
     private var cachedVolumes: [VolumeUsage] = []
     private var cachedDriveHealth = DriveHealth()
-    private var cachedNetworkMetadata = NetworkMetadata(
-        primaryInterfaceName: nil,
-        gateway: nil,
-        proxy: nil,
-        interfaceKinds: [:],
-        wifi: nil
-    )
     private var cachedPower = PowerUsage()
-    /// 最近一次读到的 FNum、Ftst。
+
+    /// 硬件静态风扇参数缓存：风扇数、每台风扇最低/最高转速、模式键大小写
     private var reportedFanCount = 0
     private var fanForceTestSet: Bool?
+    private var hasSampledForceTestOnce = false
+    private var cachedMinRPM: [Int: Double] = [:]
+    private var cachedMaxRPM: [Int: Double] = [:]
+    private var cachedModeKey: [Int: UInt32] = [:]
+
     private var lastPeripheralSample: Date?
     private var lastDriveHealthSample: Date?
     private var lastLiveThermalSample: Date?
@@ -86,63 +146,114 @@ actor SystemSampler {
     private let driveHealthInterval: TimeInterval = 5 * 60
     private let idlePeripheralInterval: TimeInterval = 60
 
-    // 面板隐藏时放慢采样，菜单栏不需要这么频繁地更新。
+    // 面板隐藏时放慢外设采样，菜单栏不需要这么频繁地更新。
     private var isPanelVisible = false
+
+    init(probes: Probes? = nil) {
+        self.probes = probes
+    }
+
+    deinit {
+        for service in blockStorageServices { IOObjectRelease(service) }
+        if probes?.matchGPUServices == nil {
+            for service in gpuAcceleratorServices { IOObjectRelease(service) }
+        }
+        if probes?.matchBatteryService == nil {
+            if batteryService != 0 { IOObjectRelease(batteryService) }
+            if batteryPackService != 0 { IOObjectRelease(batteryPackService) }
+        }
+    }
 
     func setPanelVisible(_ isVisible: Bool) {
         isPanelVisible = isVisible
     }
 
+    /// 诊断导出按需查询已挂载卷数，不在主采样循环里枚举所有卷
+    nonisolated static func mountedVolumeCount() -> Int {
+        FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: nil,
+            options: [.skipHiddenVolumes]
+        )?.count ?? 1
+    }
+
+    /// 诊断导出按需查询系统电脑名称，不在冷启动热路径同步查询 SCDynamicStore
+    nonisolated static func computerName() -> String {
+        SCDynamicStoreCopyComputerName(nil, nil) as String? ?? ProcessInfo.processInfo.hostName
+    }
+
     /// livePower：菜单栏显示功耗或温度，面板关着也要按预设模式的节奏读温度、功耗这一块
     func sample(forceSlowMetrics: Bool = false, livePower: Bool = false) -> SystemSnapshot {
-        let now = Date()
+        let now = probes?.now?() ?? Date()
         let demand = FanThermalDemand.current
         if hostIdentity == nil {
             hostIdentity = Self.loadHostIdentity()
         }
-        if !didLoadGPUDevices {
-            gpuDevices = Self.loadGPUDevices()
-            didLoadGPUDevices = true
-        }
+
+        let readControlState = demand.needsFanControlState || isPanelVisible || forceSlowMetrics || !hasSampledForceTestOnce
+        let readTargets = isPanelVisible || forceSlowMetrics
+        var refreshedGPUThisPass = false
+
         if forceSlowMetrics || shouldRefresh(
             lastPeripheralSample,
             at: now,
             interval: isPanelVisible ? peripheralInterval : idlePeripheralInterval
         ) {
-            cachedVolumes = sampleVolumes()
-            cachedPower = samplePower()
-            cachedNetworkMetadata = Self.loadNetworkMetadata()
+            refreshBlockStorageServices()
+            refreshGPUServices()
+            refreshedGPUThisPass = true
+            refreshPrimaryInterface()
+            cachedVolumes = sampleRootVolume()
+            cachedPower = samplePower(
+                readControlState: readControlState,
+                readTargets: readTargets,
+                refreshFanCount: reportedFanCount == 0
+            )
             lastPeripheralSample = now
             lastLiveThermalSample = now
         } else if demand.needsLiveChipTemperature || livePower,
                   shouldRefresh(lastLiveThermalSample, at: now, interval: FanThermalDemand.liveChipInterval) {
-            // 预设（曲线）模式在跑，或菜单栏显示功耗、温度：只加快温度、风扇、电池这一块，卷和网络信息仍按原节奏
-            cachedPower = samplePower()
+            // 预设（曲线）模式在跑，或菜单栏显示功耗、温度：只加快温度、风扇、电池这一块，卷和网络接口仍按原节奏
+            cachedPower = samplePower(
+                readControlState: readControlState,
+                readTargets: readTargets,
+                refreshFanCount: reportedFanCount == 0
+            )
             lastLiveThermalSample = now
         } else {
-            // 其余时候外设仍按低频采样，但风扇转速只是几个廉价的 SMC 读取，每个周期都读，
-            // 菜单栏的风扇转速和图标才不会 60 秒才动一次
-            cachedPower.fans = sampleFans()
+            // 外设缓存期内只读风扇动态键
+            cachedPower.fans = sampleFans(
+                readControlState: readControlState,
+                readTargets: readTargets,
+                refreshFanCount: reportedFanCount == 0
+            )
         }
+
         let driveInterval = demand.needsLiveSSDTemperature
             ? min(driveHealthInterval, FanThermalDemand.liveSSDInterval)
             : driveHealthInterval
-        if forceSlowMetrics || shouldRefresh(lastDriveHealthSample, at: now, interval: driveInterval) {
-            let driveHealth = sampleDriveHealth()
-            if driveHealth.smartStatus != nil {
-                cachedDriveHealth = driveHealth
+        let effectiveDriveInterval = forceSlowMetrics ? min(driveInterval, FanThermalDemand.liveSSDInterval) : driveInterval
+        if shouldRefresh(lastDriveHealthSample, at: now, interval: effectiveDriveInterval) {
+            var temp = Double.nan
+            var warning: UInt8 = 0
+            if FanitoNVMeSMARTRead(&temp, &warning), temp.isFinite {
+                cachedDriveHealth = DriveHealth(
+                    smartStatus: warning == 0 ? "Verified" : "Warning",
+                    temperatureCelsius: temp,
+                    temperatureIsStale: false
+                )
             } else {
                 // 读取失败：保留旧值给监控显示，但标成过期，曲线据此走「读不到温度」
                 cachedDriveHealth.temperatureIsStale = true
             }
             lastDriveHealthSample = now
         }
+
         cachedPower.reportedFanCount = reportedFanCount
         cachedPower.fanForceTestSet = fanForceTestSet
 
         return SystemSnapshot(
             date: now,
-            host: sampleHost(),
+            host: hostIdentity?.details ?? HostDetails(),
             cpu: sampleCPU(),
             memory: sampleMemory(),
             network: sampleNetwork(at: now),
@@ -150,8 +261,8 @@ actor SystemSampler {
             driveHealth: cachedDriveHealth,
             volumes: cachedVolumes,
             power: cachedPower,
-            gpuDevices: gpuDevices,
-            gpu: sampleGPU()
+            gpuDevices: [],
+            gpu: sampleGPU(allowRefreshIfEmpty: !refreshedGPUThisPass)
         )
     }
 
@@ -159,6 +270,8 @@ actor SystemSampler {
         guard let previous else { return true }
         return date.timeIntervalSince(previous) >= interval
     }
+
+    // MARK: - CPU & 内存
 
     private func sampleCPU() -> CPUUsage {
         var cpuCount: natural_t = 0
@@ -178,51 +291,65 @@ actor SystemSampler {
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), size)
         }
 
+        let count = Int(cpuCount)
         let stateCount = Int(CPU_STATE_MAX)
-        let current = (0 ..< Int(cpuCount)).map { index in
+        let hasPrevious = previousCPUTicks.count == count
+        if !hasPrevious {
+            previousCPUTicks = []
+            previousCPUTicks.reserveCapacity(count)
+            for index in 0..<count {
+                let offset = index * stateCount
+                previousCPUTicks.append(CPUTicks(
+                    user: UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_USER)])),
+                    system: UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_SYSTEM)])),
+                    idle: UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_IDLE)])),
+                    nice: UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_NICE)]))
+                ))
+            }
+            return CPUUsage(perCore: Array(repeating: 0, count: count))
+        }
+
+        var perCore = [Double](repeating: 0, count: count)
+        var totalUser: UInt64 = 0
+        var totalSystem: UInt64 = 0
+        var totalIdle: UInt64 = 0
+        var totalNice: UInt64 = 0
+
+        for index in 0..<count {
             let offset = index * stateCount
-            return CPUTicks(
-                user: UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_USER)])),
-                system: UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_SYSTEM)])),
-                idle: UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_IDLE)])),
-                nice: UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_NICE)]))
-            )
+            let u = UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_USER)]))
+            let s = UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_SYSTEM)]))
+            let i = UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_IDLE)]))
+            let n = UInt64(UInt32(bitPattern: info[offset + Int(CPU_STATE_NICE)]))
+
+            let prev = previousCPUTicks[index]
+            let du = tickDelta(u, previous: prev.user)
+            let ds = tickDelta(s, previous: prev.system)
+            let di = tickDelta(i, previous: prev.idle)
+            let dn = tickDelta(n, previous: prev.nice)
+
+            previousCPUTicks[index] = CPUTicks(user: u, system: s, idle: i, nice: n)
+
+            totalUser &+= du
+            totalSystem &+= ds
+            totalIdle &+= di
+            totalNice &+= dn
+
+            let coreTotal = du &+ ds &+ di &+ dn
+            if coreTotal > 0 {
+                perCore[index] = Double(du &+ ds &+ dn) / Double(coreTotal) * 100
+            }
         }
 
-        defer { previousCPUTicks = current }
-        guard previousCPUTicks.count == current.count else {
-            return CPUUsage(perCore: Array(repeating: 0, count: current.count))
-        }
-
-        let deltas = zip(current, previousCPUTicks).map { current, previous in
-            CPUTicks(
-                user: tickDelta(current.user, previous: previous.user),
-                system: tickDelta(current.system, previous: previous.system),
-                idle: tickDelta(current.idle, previous: previous.idle),
-                nice: tickDelta(current.nice, previous: previous.nice)
-            )
-        }
-        let aggregate = deltas.reduce(CPUTicks(user: 0, system: 0, idle: 0, nice: 0)) { partial, ticks in
-            CPUTicks(
-                user: partial.user + ticks.user,
-                system: partial.system + ticks.system,
-                idle: partial.idle + ticks.idle,
-                nice: partial.nice + ticks.nice
-            )
-        }
-
-        func percent(_ value: UInt64, total: UInt64) -> Double {
-            guard total > 0 else { return 0 }
-            return Double(value) / Double(total) * 100
-        }
-
-        let perCore = deltas.map { percent($0.user + $0.system + $0.nice, total: $0.total) }
+        let grandTotal = totalUser &+ totalSystem &+ totalIdle &+ totalNice
+        guard grandTotal > 0 else { return CPUUsage(perCore: perCore) }
+        let invTotal = 100.0 / Double(grandTotal)
         return CPUUsage(
-            total: percent(aggregate.user + aggregate.system + aggregate.nice, total: aggregate.total),
-            user: percent(aggregate.user, total: aggregate.total),
-            system: percent(aggregate.system, total: aggregate.total),
-            nice: percent(aggregate.nice, total: aggregate.total),
-            idle: percent(aggregate.idle, total: aggregate.total),
+            total: Double(totalUser &+ totalSystem &+ totalNice) * invTotal,
+            user: Double(totalUser) * invTotal,
+            system: Double(totalSystem) * invTotal,
+            nice: Double(totalNice) * invTotal,
+            idle: Double(totalIdle) * invTotal,
             perCore: perCore
         )
     }
@@ -245,16 +372,13 @@ actor SystemSampler {
 
         guard result == KERN_SUCCESS else { return MemoryUsage() }
 
-        let pageSize = UInt64(vm_kernel_page_size)
-        let total = ProcessInfo.processInfo.physicalMemory
+        let pageSize = Self.kernelPageSize
+        let total = Self.physicalMemoryBytes
         let free = UInt64(statistics.free_count) * pageSize
         let cached = UInt64(statistics.external_page_count) * pageSize
         let wired = UInt64(statistics.wire_count) * pageSize
         let compressed = UInt64(statistics.compressor_page_count) * pageSize
         let used = total > free + cached ? total - free - cached : 0
-        var swap = xsw_usage()
-        var swapSize = MemoryLayout<xsw_usage>.size
-        let hasSwap = sysctlbyname("vm.swapusage", &swap, &swapSize, nil, 0) == 0
 
         return MemoryUsage(
             totalBytes: total,
@@ -263,10 +387,6 @@ actor SystemSampler {
             cachedBytes: cached,
             wiredBytes: wired,
             compressedBytes: compressed,
-            swapUsedBytes: hasSwap ? swap.xsu_used : 0,
-            pageIns: UInt64(statistics.pageins),
-            pageOuts: UInt64(statistics.pageouts),
-            faults: UInt64(statistics.faults),
             pressure: sampleMemoryPressure()
         )
     }
@@ -291,375 +411,209 @@ actor SystemSampler {
         }
     }
 
+    // MARK: - 网络（单接口 sysctl NET_RT_IFLIST2）
+
+    private func ensureDynamicStore() -> SCDynamicStore? {
+        if let dynamicStore { return dynamicStore }
+        if let created = SCDynamicStoreCreate(nil, "Fanito" as CFString, nil, nil) {
+            dynamicStore = created
+            return created
+        }
+        return nil
+    }
+
+    private func refreshPrimaryInterface() {
+        let primary: String?
+        if let createStore = probes?.createDynamicStore {
+            if probeDynamicStore == nil {
+                probeDynamicStore = createStore()
+            }
+            if let store = probeDynamicStore {
+                primary = probes?.readPrimaryInterfaceName?(store)
+            } else {
+                primary = nil
+            }
+        } else if let store = ensureDynamicStore() {
+            let ipv4 = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any]
+            if let v4 = ipv4?["PrimaryInterface"] as? String {
+                primary = v4
+            } else {
+                let ipv6 = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv6" as CFString) as? [String: Any]
+                primary = ipv6?["PrimaryInterface"] as? String
+            }
+        } else {
+            primary = nil
+        }
+
+        // 每次低频刷新都重新解析 ifindex，兼容同名网卡（USB 网卡 / VPN utun）重连换索引
+        let resolvedIndex: UInt32
+        if let primary {
+            resolvedIndex = probes?.resolveInterfaceIndex?(primary) ?? if_nametoindex(primary)
+        } else {
+            resolvedIndex = 0
+        }
+
+        if primary != primaryInterfaceName || resolvedIndex != primaryInterfaceIndex {
+            primaryInterfaceName = primary
+            primaryInterfaceIndex = resolvedIndex
+            previousNetworkBytes = nil
+        }
+    }
+
+    private func readPrimaryInterfaceBytes() -> (received: UInt64, sent: UInt64)? {
+        guard primaryInterfaceIndex != 0 else { return nil }
+        if let customRead = probes?.readInterfaceBytes {
+            return customRead(primaryInterfaceIndex)
+        }
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, Int32(primaryInterfaceIndex)]
+        var length = networkBuffer.count
+        var rc = sysctl(&mib, 6, &networkBuffer, &length, nil, 0)
+        if rc != 0 && errno == ENOMEM {
+            var needed = 0
+            guard sysctl(&mib, 6, nil, &needed, nil, 0) == 0, needed > 0 else { return nil }
+            networkBuffer = [UInt8](repeating: 0, count: needed + 512)
+            length = networkBuffer.count
+            rc = sysctl(&mib, 6, &networkBuffer, &length, nil, 0)
+        }
+        guard rc == 0, length >= MemoryLayout<if_msghdr2>.size else { return nil }
+
+        return networkBuffer.withUnsafeBytes { raw in
+            var offset = 0
+            while offset + MemoryLayout<if_msghdr>.size <= length {
+                let base = raw.baseAddress!.advanced(by: offset)
+                let hdr = base.loadUnaligned(as: if_msghdr.self)
+                let msgLen = Int(hdr.ifm_msglen)
+                guard msgLen > 0, offset + msgLen <= length else { break }
+                if hdr.ifm_type == UInt8(RTM_IFINFO2), msgLen >= MemoryLayout<if_msghdr2>.size {
+                    let info = base.loadUnaligned(as: if_msghdr2.self)
+                    let flags = info.ifm_flags
+                    let isActive = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+                    let isLoopback = (flags & IFF_LOOPBACK) != 0
+                    guard isActive && !isLoopback else { return nil }
+                    return (info.ifm_data.ifi_ibytes, info.ifm_data.ifi_obytes)
+                }
+                offset += msgLen
+            }
+            return nil
+        }
+    }
+
     private func sampleNetwork(at date: Date) -> NetworkUsage {
-        var pointer: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&pointer) == 0, let first = pointer else { return NetworkUsage() }
-        defer { freeifaddrs(pointer) }
-
-        var interfaces: [NetworkInterfaceUsage] = []
-        var ipv4Addresses: [String: String] = [:]
-        var ipv6Addresses: [String: String] = [:]
-        var cursor: UnsafeMutablePointer<ifaddrs>? = first
-
-        while let item = cursor?.pointee {
-            defer { cursor = item.ifa_next }
-            guard let address = item.ifa_addr else { continue }
-            let family = Int32(address.pointee.sa_family)
-            guard family == AF_INET || family == AF_INET6 else { continue }
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            guard getnameinfo(
-                address,
-                socklen_t(address.pointee.sa_len),
-                &host,
-                socklen_t(host.count),
-                nil,
-                0,
-                NI_NUMERICHOST
-            ) == 0 else { continue }
-            let name = String(cString: item.ifa_name)
-            let value = String(cString: host)
-            if family == AF_INET {
-                ipv4Addresses[name] = value
-            } else if !value.hasPrefix("fe80:") {
-                ipv6Addresses[name] = value
-            }
-        }
-
-        cursor = first
-
-        while let item = cursor?.pointee {
-            defer { cursor = item.ifa_next }
-            guard let address = item.ifa_addr, address.pointee.sa_family == UInt8(AF_LINK), let data = item.ifa_data else {
-                continue
-            }
-
-            let flags = Int32(item.ifa_flags)
-            let isLoopback = flags & IFF_LOOPBACK != 0
-            guard !isLoopback else { continue }
-
-            let usage = data.assumingMemoryBound(to: if_data.self).pointee
-            let name = String(cString: item.ifa_name)
-            let isActive = flags & IFF_UP != 0 && flags & IFF_RUNNING != 0
-            let wifiRate = cachedNetworkMetadata.wifi.flatMap {
-                $0.interfaceName == name ? $0.transmitRateBitsPerSecond : nil
-            }
-            let interface = NetworkInterfaceUsage(
-                name: name,
-                kind: cachedNetworkMetadata.interfaceKinds[name] ?? Self.fallbackInterfaceKind(name),
-                address: ipv4Addresses[name] ?? ipv6Addresses[name],
-                receivedBytes: UInt64(usage.ifi_ibytes),
-                sentBytes: UInt64(usage.ifi_obytes),
-                isActive: isActive,
-                linkSpeedBitsPerSecond: wifiRate ?? UInt64(usage.ifi_baudrate)
+        // 单次 sysctl 读取失败时保留最后一次有效计数与时间，绝不用 0 覆盖基线制造虚假尖峰
+        guard let counters = readPrimaryInterfaceBytes() else {
+            return NetworkUsage(
+                downloadBytesPerSecond: 0,
+                uploadBytesPerSecond: 0,
+                totalReceivedBytes: previousNetworkBytes?.received ?? 0,
+                totalSentBytes: previousNetworkBytes?.sent ?? 0,
+                primaryInterfaceName: primaryInterfaceName
             )
-            interfaces.append(interface)
         }
 
-        let primaryInterfaceName = cachedNetworkMetadata.primaryInterfaceName
-        let primaryInterface = interfaces.first {
-            $0.name == primaryInterfaceName && $0.isActive
-        }
-        let received = primaryInterface?.receivedBytes ?? 0
-        let sent = primaryInterface?.sentBytes ?? 0
+        let received = counters.received
+        let sent = counters.sent
         let elapsed = previousNetworkBytes.map { date.timeIntervalSince($0.date) } ?? 0
         let hasSameInterface = previousNetworkBytes?.interfaceName == primaryInterfaceName
-        let previousReceived = hasSameInterface ? previousNetworkBytes?.received ?? received : received
-        let previousSent = hasSameInterface ? previousNetworkBytes?.sent ?? sent : sent
+            && previousNetworkBytes?.interfaceIndex == primaryInterfaceIndex
+        let previousReceived = hasSameInterface ? (previousNetworkBytes?.received ?? received) : received
+        let previousSent = hasSameInterface ? (previousNetworkBytes?.sent ?? sent) : sent
         let receivedDelta = received >= previousReceived ? received - previousReceived : 0
         let sentDelta = sent >= previousSent ? sent - previousSent : 0
         let download = elapsed > 0 ? Double(receivedDelta) / elapsed : 0
         let upload = elapsed > 0 ? Double(sentDelta) / elapsed : 0
-        previousNetworkBytes = (primaryInterfaceName, received, sent, date)
-        let proxy = cachedNetworkMetadata.proxy ?? tunnelUsage(from: interfaces)
+        previousNetworkBytes = (primaryInterfaceName, primaryInterfaceIndex, received, sent, date)
 
         return NetworkUsage(
             downloadBytesPerSecond: download,
             uploadBytesPerSecond: upload,
             totalReceivedBytes: received,
             totalSentBytes: sent,
-            primaryInterfaceName: primaryInterfaceName,
-            gateway: cachedNetworkMetadata.gateway,
-            proxy: proxy,
-            wifi: cachedNetworkMetadata.wifi,
-            interfaces: interfaces.sorted { lhs, rhs in
-                if lhs.name == cachedNetworkMetadata.primaryInterfaceName { return true }
-                if rhs.name == cachedNetworkMetadata.primaryInterfaceName { return false }
-                if lhs.isActive != rhs.isActive { return lhs.isActive }
-                return lhs.name < rhs.name
-            }
+            primaryInterfaceName: primaryInterfaceName
         )
     }
 
-    private nonisolated static func loadNetworkMetadata() -> NetworkMetadata {
-        let store = SCDynamicStoreCreate(nil, "Fanito" as CFString, nil, nil)
-        let globalIPv4 = store.flatMap {
-            SCDynamicStoreCopyValue($0, "State:/Network/Global/IPv4" as CFString) as? [String: Any]
-        }
-        let globalIPv6 = store.flatMap {
-            SCDynamicStoreCopyValue($0, "State:/Network/Global/IPv6" as CFString) as? [String: Any]
-        }
-        let primaryInterfaceName = globalIPv4?["PrimaryInterface"] as? String
-            ?? globalIPv6?["PrimaryInterface"] as? String
-        let gateway = globalIPv4?["Router"] as? String
-            ?? globalIPv6?["Router"] as? String
-        let proxy = loadConfiguredProxy()
+    // MARK: - 磁盘与卷
 
-        var kinds: [String: String] = [:]
-        if let allInterfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] {
-            for interface in allInterfaces {
-                guard let name = SCNetworkInterfaceGetBSDName(interface) as String? else { continue }
-                let displayName = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?
-                let type = SCNetworkInterfaceGetInterfaceType(interface) as String?
-                kinds[name] = displayName ?? type ?? fallbackInterfaceKind(name)
-            }
-        }
-
-        let wifiInterface = primaryInterfaceName.flatMap {
-            CWWiFiClient.shared().interface(withName: $0)
-        } ?? CWWiFiClient.shared().interface()
-        let wifi: WiFiUsage?
-        if let wifiInterface,
-           let interfaceName = wifiInterface.interfaceName,
-           wifiInterface.powerOn() {
-            let channel = wifiInterface.wlanChannel()
-            let channelDescription = channel.map {
-                "\($0.channelNumber) (\(channelBandName($0.channelBand.rawValue)))"
-            }
-            let signal = wifiInterface.rssiValue()
-            wifi = WiFiUsage(
-                interfaceName: interfaceName,
-                physicalMode: wifiModeName(wifiInterface.activePHYMode().rawValue),
-                networkName: wifiInterface.ssid(),
-                signalStrengthDBm: signal < 0 ? signal : nil,
-                channelDescription: channelDescription,
-                transmitRateBitsPerSecond: UInt64(max(0, wifiInterface.transmitRate()) * 1_000_000)
-            )
-            kinds[interfaceName] = "Wi-Fi"
-        } else {
-            wifi = nil
-        }
-
-        return NetworkMetadata(
-            primaryInterfaceName: primaryInterfaceName,
-            gateway: gateway,
-            proxy: proxy,
-            interfaceKinds: kinds,
-            wifi: wifi
-        )
-    }
-
-    private nonisolated static func loadConfiguredProxy() -> NetworkProxyUsage? {
-        let environment = ProcessInfo.processInfo.environment
-        for key in [
-            "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY",
-            "all_proxy", "ALL_PROXY"
-        ] {
-            guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty else {
-                continue
-            }
-            let type = raw.lowercased().hasPrefix("socks") ? "SOCKS" : "HTTP"
-            return NetworkProxyUsage(
-                type: type,
-                host: proxyHost(from: raw) ?? raw,
-                isTunnel: false
-            )
-        }
-
-        guard let values = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return nil }
-        let configurations = [
-            ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "SOCKS"),
-            ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "HTTPS"),
-            ("HTTPEnable", "HTTPProxy", "HTTPPort", "HTTP")
+    private func sampleRootVolume() -> [VolumeUsage] {
+        var st = statfs()
+        guard statfs("/", &st) == 0 else { return cachedVolumes }
+        let blockSize = Int64(st.f_bsize)
+        let total = Int64(st.f_blocks) * blockSize
+        let available = Int64(st.f_bavail) * blockSize
+        return [
+            VolumeUsage(
+                name: "Macintosh HD",
+                mountPath: "/",
+                format: nil,
+                totalBytes: total,
+                availableBytes: available
+            ),
         ]
-        for configuration in configurations where integerValue(values[configuration.0]) == 1 {
-            let host = values[configuration.1] as? String
-            let port = integerValue(values[configuration.2])
-            return NetworkProxyUsage(
-                type: configuration.3,
-                host: proxyAddress(host: host, port: port) ?? "System Proxy",
-                isTunnel: false
-            )
-        }
-        if integerValue(values["ProxyAutoConfigEnable"]) == 1 {
-            let raw = values["ProxyAutoConfigURLString"] as? String ?? ""
-            return NetworkProxyUsage(
-                type: "PAC",
-                host: proxyHost(from: raw) ?? "PAC",
-                isTunnel: false
-            )
-        }
-        if integerValue(values["ProxyAutoDiscoveryEnable"]) == 1 {
-            return NetworkProxyUsage(type: "WPAD", host: "Auto Discovery", isTunnel: false)
-        }
-        return nil
     }
 
-    private nonisolated static func integerValue(_ value: Any?) -> Int {
-        if let number = value as? NSNumber { return number.intValue }
-        if let string = value as? String { return Int(string) ?? 0 }
-        return 0
-    }
-
-    private nonisolated static func proxyAddress(host: String?, port: Int) -> String? {
-        guard let host = host?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !host.isEmpty else {
-            return nil
-        }
-        return port > 0 ? "\(host):\(port)" : host
-    }
-
-    private nonisolated static func proxyHost(from raw: String) -> String? {
-        let candidate = raw.contains("://") ? raw : "http://" + raw
-        guard let components = URLComponents(string: candidate),
-              let host = components.host,
-              !host.isEmpty else {
-            return nil
-        }
-        return components.port.map { "\(host):\($0)" } ?? host
-    }
-
-    private func tunnelUsage(from interfaces: [NetworkInterfaceUsage]) -> NetworkProxyUsage? {
-        let active = interfaces.filter {
-            ($0.name.lowercased().hasPrefix("utun") || $0.name.lowercased().hasPrefix("tun"))
-                && $0.isActive
-                && $0.receivedBytes + $0.sentBytes > 0
-        }.map(\.name).sorted()
-        guard let first = active.first else { return nil }
-        return NetworkProxyUsage(
-            type: "TUN",
-            host: active.count > 1 ? first + "+" : first,
-            isTunnel: true
-        )
-    }
-
-    private nonisolated static func fallbackInterfaceKind(_ name: String) -> String {
-        if name.hasPrefix("utun") { return "VPN" }
-        if name.hasPrefix("bridge") { return "Bridge" }
-        if name.hasPrefix("en") { return "Ethernet" }
-        if name.hasPrefix("awdl") { return "Apple Wireless Direct Link" }
-        if name.hasPrefix("llw") { return "Low-latency Wi-Fi" }
-        return "Network interface"
-    }
-
-    private nonisolated static func wifiModeName(_ rawValue: Int) -> String {
-        switch rawValue {
-        case 7: "Wi-Fi 7"
-        case 6: "Wi-Fi 6"
-        case 5: "Wi-Fi 5"
-        case 4: "Wi-Fi 4"
-        case 3: "802.11g"
-        case 2: "802.11b"
-        case 1: "802.11a"
-        default: "Wi-Fi"
-        }
-    }
-
-    private nonisolated static func channelBandName(_ rawValue: Int) -> String {
-        switch rawValue {
-        case 3: "6 GHz"
-        case 2: "5 GHz"
-        case 1: "2.4 GHz"
-        default: "Unknown band"
-        }
-    }
-
-    private func sampleVolumes() -> [VolumeUsage] {
-        let keys: Set<URLResourceKey> = [
-            .volumeLocalizedNameKey,
-            .volumeLocalizedFormatDescriptionKey,
-            .volumeTotalCapacityKey,
-            .volumeAvailableCapacityKey
-        ]
-        let urls = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: Array(keys),
-            options: [.skipHiddenVolumes]
-        ) ?? [URL(fileURLWithPath: "/")]
-
-        return urls.compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: keys),
-                  let total = values.volumeTotalCapacity,
-                  let available = values.volumeAvailableCapacity else {
-                return nil
-            }
-            return VolumeUsage(
-                name: values.volumeLocalizedName ?? url.lastPathComponent,
-                mountPath: url.path,
-                format: values.volumeLocalizedFormatDescription,
-                totalBytes: Int64(total),
-                availableBytes: Int64(available)
-            )
-        }
-        .sorted { lhs, rhs in
-            if lhs.mountPath == "/" { return true }
-            if rhs.mountPath == "/" { return false }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
-    }
-
-    private func sampleDiskActivity(at date: Date) -> DiskActivity {
+    private func refreshBlockStorageServices() {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
             kIOMainPortDefault,
             IOServiceMatching("IOBlockStorageDriver"),
             &iterator
-        ) == KERN_SUCCESS else { return DiskActivity() }
+        ) == KERN_SUCCESS else { return }
         defer { IOObjectRelease(iterator) }
 
-        var totalRead: UInt64 = 0
-        var totalWritten: UInt64 = 0
-        var totalReadOperations: UInt64 = 0
-        var totalWriteOperations: UInt64 = 0
+        var matched: [io_service_t] = []
         var service = IOIteratorNext(iterator)
         while service != 0 {
+            matched.append(service)
+            service = IOIteratorNext(iterator)
+        }
+        for old in blockStorageServices { IOObjectRelease(old) }
+        blockStorageServices = matched
+    }
+
+    private func sampleDiskActivity(at date: Date) -> DiskActivity {
+        if blockStorageServices.isEmpty {
+            refreshBlockStorageServices()
+        }
+        var totalRead: UInt64 = 0
+        var totalWritten: UInt64 = 0
+        for service in blockStorageServices {
             if let statistics = IORegistryEntryCreateCFProperty(
                 service,
                 "Statistics" as CFString,
                 kCFAllocatorDefault,
                 0
             )?.takeRetainedValue() as? [String: Any] {
-                totalRead += (statistics["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
-                totalWritten += (statistics["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
-                totalReadOperations += (statistics["Operations (Read)"] as? NSNumber)?.uint64Value ?? 0
-                totalWriteOperations += (statistics["Operations (Write)"] as? NSNumber)?.uint64Value ?? 0
+                totalRead &+= (statistics["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
+                totalWritten &+= (statistics["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
             }
-            IOObjectRelease(service)
-            service = IOIteratorNext(iterator)
         }
 
         let elapsed = previousDiskCounters.map { date.timeIntervalSince($0.date) } ?? 0
         let priorRead = previousDiskCounters?.readBytes ?? totalRead
         let priorWritten = previousDiskCounters?.writtenBytes ?? totalWritten
-        let priorReadOperations = previousDiskCounters?.readOperations ?? totalReadOperations
-        let priorWriteOperations = previousDiskCounters?.writeOperations ?? totalWriteOperations
         let readDelta = totalRead >= priorRead ? totalRead - priorRead : 0
         let writeDelta = totalWritten >= priorWritten ? totalWritten - priorWritten : 0
-        let readOperationDelta = totalReadOperations >= priorReadOperations ? totalReadOperations - priorReadOperations : 0
-        let writeOperationDelta = totalWriteOperations >= priorWriteOperations ? totalWriteOperations - priorWriteOperations : 0
-        previousDiskCounters = (totalRead, totalWritten, totalReadOperations, totalWriteOperations, date)
+        previousDiskCounters = (totalRead, totalWritten, date)
+
         return DiskActivity(
             readBytesPerSecond: elapsed > 0 ? Double(readDelta) / elapsed : 0,
-            writeBytesPerSecond: elapsed > 0 ? Double(writeDelta) / elapsed : 0,
-            readOperationsPerSecond: elapsed > 0 ? Double(readOperationDelta) / elapsed : 0,
-            writeOperationsPerSecond: elapsed > 0 ? Double(writeOperationDelta) / elapsed : 0
+            writeBytesPerSecond: elapsed > 0 ? Double(writeDelta) / elapsed : 0
         )
     }
 
-    private func sampleDriveHealth() -> DriveHealth {
-        guard let data = FanitoNVMeSMARTData() else { return DriveHealth() }
-        return DriveHealth(
-            model: data["model"] as? String,
-            smartStatus: data["smartStatus"] as? String,
-            trimEnabled: (data["trimEnabled"] as? NSNumber)?.boolValue,
-            temperatureCelsius: (data["temperatureCelsius"] as? NSNumber)?.doubleValue,
-            totalWrittenBytes: (data["totalWrittenBytes"] as? NSNumber)?.uint64Value
-        )
-    }
+    // MARK: - 电池、温度与风扇
 
-    private func samplePower() -> PowerUsage {
-        let telemetry = Self.sampleBatteryTelemetry()
-        let thermals = sampleThermals()
-        let energy = sampleEnergy(at: Date())
+    private func samplePower(
+        readControlState: Bool,
+        readTargets: Bool,
+        refreshFanCount: Bool
+    ) -> PowerUsage {
+        let telemetry = sampleBatteryTelemetry()
+        let thermals = sampleThermals(
+            readControlState: readControlState,
+            readTargets: readTargets,
+            refreshFanCount: refreshFanCount
+        )
         let snapshot = IOPSCopyPowerSourcesInfo().takeRetainedValue()
         let sources = IOPSCopyPowerSourcesList(snapshot).takeRetainedValue() as Array
         guard let source = sources.first,
@@ -668,20 +622,13 @@ actor SystemSampler {
                 isExternalPowerConnected: telemetry.isExternalPowerConnected,
                 batteryTemperatureCelsius: telemetry.batteryTemperatureCelsius,
                 cycleCount: telemetry.cycleCount,
-                batteryHealth: telemetry.batteryHealth,
-                batteryHealthPercent: telemetry.batteryHealthPercent,
                 voltageVolts: telemetry.voltageVolts,
                 currentAmps: telemetry.currentAmps,
                 systemLoadWatts: telemetry.systemLoadWatts,
                 adapterInputWatts: telemetry.adapterInputWatts,
                 cpuTemperatureCelsius: thermals.cpu,
                 gpuTemperatureCelsius: thermals.gpu,
-                temperatureSensors: thermals.sensors,
-                fans: thermals.fans,
-                cpuPowerWatts: energy["CPU"],
-                gpuPowerWatts: energy["GPU"],
-                neuralEnginePowerWatts: energy["ANE"],
-                memoryPowerWatts: energy["RAM"]
+                fans: thermals.fans
             )
         }
 
@@ -702,216 +649,233 @@ actor SystemSampler {
             timeRemainingMinutes: minutes.flatMap { $0 >= 0 ? $0 : nil },
             batteryTemperatureCelsius: telemetry.batteryTemperatureCelsius,
             cycleCount: telemetry.cycleCount,
-            batteryHealth: telemetry.batteryHealth,
-            batteryHealthPercent: telemetry.batteryHealthPercent,
             voltageVolts: telemetry.voltageVolts,
             currentAmps: telemetry.currentAmps,
             systemLoadWatts: telemetry.systemLoadWatts,
             adapterInputWatts: telemetry.adapterInputWatts,
             cpuTemperatureCelsius: thermals.cpu,
             gpuTemperatureCelsius: thermals.gpu,
-            temperatureSensors: thermals.sensors,
-            fans: thermals.fans,
-            cpuPowerWatts: energy["CPU"],
-            gpuPowerWatts: energy["GPU"],
-            neuralEnginePowerWatts: energy["ANE"],
-            memoryPowerWatts: energy["RAM"]
+            fans: thermals.fans
         )
     }
 
-    /// 芯片温度只取这几类传感器；其余传感器的读数没有地方用，不读
-    private nonisolated static let cpuSensorPrefixes = ["pACC MTR Temp", "eACC MTR Temp"]
-    private nonisolated static let gpuSensorPrefixes = ["GPU MTR Temp"]
+    private func sampleThermals(
+        readControlState: Bool,
+        readTargets: Bool,
+        refreshFanCount: Bool
+    ) -> (cpu: Double?, gpu: Double?, fans: [FanUsage]) {
+        var rawCPU = Double.nan
+        var rawGPU = Double.nan
+        FanitoAppleSiliconChipTemperatures(&rawCPU, &rawGPU)
+        var cpu: Double? = rawCPU.isFinite ? rawCPU : nil
+        var gpu: Double? = rawGPU.isFinite ? rawGPU : nil
 
-    private func sampleThermals() -> (
-        cpu: Double?,
-        gpu: Double?,
-        sensors: [TemperatureSensor],
-        fans: [FanUsage]
-    ) {
-        let raw = FanitoAppleSiliconTemperatureSensors(Self.cpuSensorPrefixes + Self.gpuSensorPrefixes) ?? [:]
-        var sensors = raw.compactMap { name, number -> TemperatureSensor? in
-            let value = number.doubleValue
-            guard value >= 0, value <= 110 else { return nil }
-            return TemperatureSensor(name: name, valueCelsius: value)
+        if cpu == nil, hostIdentity?.isM3 == true {
+            cpu = averageSMCTemperatures(keyCodes: Self.m3CPUKeyCodes)
         }
-        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-
-        var cpuValues = sensors
-            .filter { sensor in Self.cpuSensorPrefixes.contains { sensor.name.hasPrefix($0) } }
-            .map(\.valueCelsius)
-            .filter { $0 >= 10 }
-        var gpuValues = sensors
-            .filter { sensor in Self.gpuSensorPrefixes.contains { sensor.name.hasPrefix($0) } }
-            .map(\.valueCelsius)
-            .filter { $0 >= 10 }
-
-        if cpuValues.isEmpty, hostIdentity?.chip.contains("M3") == true {
-            let m3CPUKeys = [
-                "Te05", "Te0L", "Te0P", "Te0S",
-                "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D", "Tf0E",
-                "Tf44", "Tf49", "Tf4A", "Tf4B", "Tf4D", "Tf4E",
-            ]
-            cpuValues = appendSMCTemperatures(keys: m3CPUKeys, prefix: "CPU", to: &sensors)
-        }
-        if gpuValues.isEmpty, hostIdentity?.chip.contains("M3") == true {
-            let m3GPUKeys = ["Tf14", "Tf18", "Tf19", "Tf1A", "Tf24", "Tf28", "Tf29", "Tf2A"]
-            gpuValues = appendSMCTemperatures(keys: m3GPUKeys, prefix: "GPU", to: &sensors)
+        if gpu == nil, hostIdentity?.isM3 == true {
+            gpu = averageSMCTemperatures(keyCodes: Self.m3GPUKeyCodes)
         }
 
-        if hostIdentity?.chip.hasPrefix("Intel") == true {
-            // Intel：核心温度键、GPU 温度键都在 SMC 里
-            if cpuValues.isEmpty {
-                let coreKeys = (0 ..< 10).map { "TC\($0)C" }
-                let packageKeys = ["TC0D", "TC0E", "TC0F", "TC0H", "TC0P", "TCAD"]
-                let cores = appendSMCTemperatures(keys: coreKeys, prefix: "CPU core", to: &sensors)
-                // 有核心键就只用核心键：封装和邻近键（如 TC0P）会把核心温度稀释
-                cpuValues = cores.isEmpty
-                    ? appendSMCTemperatures(keys: packageKeys, prefix: "CPU", to: &sensors)
-                    : cores
+        if hostIdentity?.isIntel == true {
+            if cpu == nil {
+                cpu = averageSMCTemperatures(keyCodes: Self.intelCoreKeyCodes)
+                    ?? averageSMCTemperatures(keyCodes: Self.intelPackageKeyCodes)
             }
-            if gpuValues.isEmpty {
-                let intelGPUKeys = ["TCGC", "TG0D", "TGDD", "TG0H", "TG0P"]
-                gpuValues = appendSMCTemperatures(keys: intelGPUKeys, prefix: "GPU", to: &sensors)
+            if gpu == nil {
+                gpu = averageSMCTemperatures(keyCodes: Self.intelGPUKeyCodes)
             }
         }
 
-        let fans = sampleFans()
-
-        return (
-            average(cpuValues),
-            average(gpuValues),
-            sensors,
-            fans
+        let fans = sampleFans(
+            readControlState: readControlState,
+            readTargets: readTargets,
+            refreshFanCount: refreshFanCount
         )
+        return (cpu, gpu, fans)
     }
 
-    /// 风扇转速、范围、目标和模式：只读几个 SMC 键，很便宜，所以每个采样周期都读。
-    private func sampleFans() -> [FanUsage] {
-        let fanCount = min(8, max(0, Int(smcReader.value(for: "FNum") ?? 0)))
-        reportedFanCount = fanCount
-        fanForceTestSet = smcReader.value(for: "Ftst").map { $0 != 0 }
-        return (0 ..< fanCount).compactMap { index -> FanUsage? in
-            guard let speed = smcReader.value(for: "F\(index)Ac"), speed >= 0 else { return nil }
-            let name: String
-            if fanCount == 2 {
-                name = index == 0 ? "Left fan" : "Right fan"
+    /// 风扇读取：硬件常量（FNum、最低/最高转速、模式键大小写）缓存，只读变化字段
+    private func sampleFans(
+        readControlState: Bool,
+        readTargets: Bool,
+        refreshFanCount: Bool
+    ) -> [FanUsage] {
+        if refreshFanCount || reportedFanCount == 0 {
+            reportedFanCount = min(8, max(0, Int(smcReader.value(forKeyCode: Self.fanNumKey) ?? 0)))
+        }
+        let fanCount = reportedFanCount
+        if readControlState {
+            fanForceTestSet = smcReader.value(forKeyCode: Self.fanForceTestKey).map { $0 != 0 }
+            hasSampledForceTestOnce = true
+        }
+        guard fanCount > 0 else { return [] }
+
+        var result: [FanUsage] = []
+        result.reserveCapacity(fanCount)
+        for index in 0..<fanCount {
+            let keys = Self.fanKeys[index]
+            guard let speed = smcReader.value(forKeyCode: keys.actual), speed >= 0 else { continue }
+            let name = fanCount == 2
+                ? (index == 0 ? "Left fan" : "Right fan")
+                : "Fan \(index + 1)"
+
+            let minRPM: Double?
+            if let cached = cachedMinRPM[index] {
+                minRPM = cached
+            } else if let fetched = smcReader.value(forKeyCode: keys.minimum) {
+                cachedMinRPM[index] = fetched
+                minRPM = fetched
             } else {
-                name = "Fan \(index + 1)"
+                minRPM = nil
             }
-            // 模式键新机型是 F%dmd，旧机型是 F%dMd，先试小写再试大写
-            let modeValue = smcReader.value(for: "F\(index)md") ?? smcReader.value(for: "F\(index)Md")
-            return FanUsage(
+
+            let maxRPM: Double?
+            if let cached = cachedMaxRPM[index] {
+                maxRPM = cached
+            } else if let fetched = smcReader.value(forKeyCode: keys.maximum) {
+                cachedMaxRPM[index] = fetched
+                maxRPM = fetched
+            } else {
+                maxRPM = nil
+            }
+
+            let targetRPM: Double? = readTargets ? smcReader.value(forKeyCode: keys.target) : nil
+
+            let isManual: Bool?
+            if readControlState {
+                let modeValue: Double?
+                if let knownKey = cachedModeKey[index] {
+                    if let v = smcReader.value(forKeyCode: knownKey) {
+                        modeValue = v
+                    } else {
+                        let fallbackKey = knownKey == keys.modeLower ? keys.modeUpper : keys.modeLower
+                        if let v = smcReader.value(forKeyCode: fallbackKey) {
+                            cachedModeKey[index] = fallbackKey
+                            modeValue = v
+                        } else {
+                            modeValue = nil
+                        }
+                    }
+                } else if let v = smcReader.value(forKeyCode: keys.modeLower) {
+                    cachedModeKey[index] = keys.modeLower
+                    modeValue = v
+                } else if let v = smcReader.value(forKeyCode: keys.modeUpper) {
+                    cachedModeKey[index] = keys.modeUpper
+                    modeValue = v
+                } else {
+                    modeValue = nil
+                }
+                // 和控制服务的判断一致：只有 0（自动）和 3（macOS 接管中）算在 macOS 手里，1、2 都是手动 / 强制
+                isManual = modeValue.map { $0 != 0 && $0 != 3 }
+            } else {
+                isManual = nil
+            }
+
+            result.append(FanUsage(
                 index: index,
                 name: name,
                 revolutionsPerMinute: speed,
-                minimumRPM: smcReader.value(for: "F\(index)Mn"),
-                maximumRPM: smcReader.value(for: "F\(index)Mx"),
-                targetRPM: smcReader.value(for: "F\(index)Tg"),
-                // 和控制服务的判断一致：只有 0（自动）和 3（macOS 接管中）算在 macOS 手里，1、2 都是手动 / 强制
-                isManual: modeValue.map { $0 != 0 && $0 != 3 }
-            )
+                minimumRPM: minRPM,
+                maximumRPM: maxRPM,
+                targetRPM: targetRPM,
+                isManual: isManual
+            ))
         }
+        return result
     }
 
-    private func appendSMCTemperatures(
-        keys: [String],
-        prefix: String,
-        to sensors: inout [TemperatureSensor]
-    ) -> [Double] {
-        keys.enumerated().compactMap { index, key in
-            guard let value = smcReader.value(for: key), value >= 10, value <= 110 else { return nil }
-            sensors.append(TemperatureSensor(name: "\(prefix) core \(index + 1)", valueCelsius: value))
-            return value
+    private func averageSMCTemperatures(keyCodes: [UInt32]) -> Double? {
+        var sum = 0.0
+        var count = 0
+        for code in keyCodes {
+            if let value = smcReader.value(forKeyCode: code), value >= 10, value <= 110 {
+                sum += value
+                count += 1
+            }
         }
+        return count > 0 ? sum / Double(count) : nil
     }
 
-    private func sampleEnergy(at date: Date) -> [String: Double] {
-        let counters = (FanitoAppleSiliconEnergyCounters() ?? [:]).reduce(into: [String: Double]()) {
-            $0[$1.key] = $1.value.doubleValue
-        }
-        defer { previousEnergyCounters = (counters, date) }
-        guard let previousEnergyCounters,
-              date > previousEnergyCounters.date
-        else { return [:] }
-
-        let elapsed = date.timeIntervalSince(previousEnergyCounters.date)
-        return counters.reduce(into: [String: Double]()) { result, item in
-            guard let previous = previousEnergyCounters.values[item.key], item.value >= previous else { return }
-            let watts = (item.value - previous) / elapsed
-            if watts.isFinite, watts >= 0 {
-                result[item.key] = watts
+    /// 仅缓存成功查找到的电池服务句柄；首次查找返回 0 时不锁死，后续外设刷新自动重试
+    private func ensureBatteryServices() {
+        if batteryService == 0 {
+            if let customMatch = probes?.matchBatteryService {
+                batteryService = customMatch()
+            } else {
+                batteryService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+            }
+            if batteryService != 0, probes?.matchBatteryService == nil {
+                // 使用 takeRetainedValue() 释放临时查询结果，避免 CF 引用泄漏
+                let hasDirectTemp = registryProperty(batteryService, "Temperature" as CFString) != nil
+                if !hasDirectTemp {
+                    batteryPackService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBatteryPack"))
+                    batteryUsesPackTemperature = batteryPackService != 0
+                }
             }
         }
     }
 
-    private func average(_ values: [Double]) -> Double? {
-        guard !values.isEmpty else { return nil }
-        return values.reduce(0, +) / Double(values.count)
+    private func resetBatteryServices() {
+        if probes?.matchBatteryService == nil {
+            if batteryService != 0 { IOObjectRelease(batteryService) }
+            if batteryPackService != 0 { IOObjectRelease(batteryPackService) }
+        }
+        batteryService = 0
+        batteryPackService = 0
+        batteryUsesPackTemperature = false
     }
 
-    /// 按类名取第一个注册表节点的全部属性
-    private static func registryProperties(matching className: String) -> [String: Any]? {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className))
-        guard service != 0 else { return nil }
-        defer { IOObjectRelease(service) }
-        var properties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS else {
-            return nil
-        }
-        return properties?.takeRetainedValue() as? [String: Any]
+    private func registryProperty(_ service: io_service_t, _ key: CFString) -> Any? {
+        IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0)?.takeRetainedValue()
     }
 
-    private static func sampleBatteryTelemetry() -> PowerUsage {
-        let service = IOServiceGetMatchingService(
-            kIOMainPortDefault,
-            IOServiceMatching("AppleSmartBattery")
-        )
-        guard service != 0 else { return PowerUsage() }
-        defer { IOObjectRelease(service) }
+    private func sampleBatteryTelemetry() -> PowerUsage {
+        ensureBatteryServices()
+        guard batteryService != 0 else { return PowerUsage() }
 
-        var properties: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(
-            service,
-            &properties,
-            kCFAllocatorDefault,
-            0
-        ) == KERN_SUCCESS,
-            let values = properties?.takeRetainedValue() as? [String: Any]
-        else { return PowerUsage() }
+        if let customRead = probes?.readBatteryTelemetry {
+            if let telemetry = customRead(batteryService) {
+                return telemetry
+            }
+            resetBatteryServices()
+            return PowerUsage()
+        }
 
-        // 新系统顶层不再放这些读数：容量在自己的 BatteryData 里，温度和故障状态在子节点 AppleSmartBatteryPack 的 BatteryData 里
-        let batteryData = values["BatteryData"] as? [String: Any]
-        let packData = Self.registryProperties(matching: "AppleSmartBatteryPack")?["BatteryData"] as? [String: Any]
-        let number = { (key: String) in (values[key] ?? batteryData?[key] ?? packData?[key]) as? NSNumber }
-        let temperature = number("Temperature").map { $0.doubleValue / 100 }
-        let externalPowerConnected = (values["ExternalConnected"] as? NSNumber)?.boolValue ?? false
-        let cycleCount = (values["CycleCount"] as? NSNumber)?.intValue
-        let batteryHealth = number("PermanentFailureStatus").map {
-            $0.intValue == 0 ? "Normal" : "Service recommended"
+        let externalNumber = registryProperty(batteryService, "ExternalConnected" as CFString) as? NSNumber
+        let cycleCount = (registryProperty(batteryService, "CycleCount" as CFString) as? NSNumber)?.intValue
+        let voltageNumber = registryProperty(batteryService, "Voltage" as CFString) as? NSNumber
+        let currentNumber = registryProperty(batteryService, "InstantAmperage" as CFString) as? NSNumber
+        let powerTelemetry = registryProperty(batteryService, "PowerTelemetryData" as CFString) as? [String: Any]
+
+        // 缓存句柄若在睡眠唤醒等场景下失效（所有核心属性都读不到），重置以便下次重连
+        if externalNumber == nil && voltageNumber == nil && powerTelemetry == nil {
+            resetBatteryServices()
+            return PowerUsage()
         }
-        let rawMaximumCapacity = number("AppleRawMaxCapacity")?.doubleValue
-        let designCapacity = number("DesignCapacity")?.doubleValue
-        let batteryHealthPercent: Double? = if let rawMaximumCapacity,
-                                               let designCapacity,
-                                               designCapacity > 0 {
-            min(rawMaximumCapacity / designCapacity * 100, 100)
-        } else {
-            nil
-        }
-        let voltage = (values["Voltage"] as? NSNumber).map { $0.doubleValue / 1_000 }
+
+        let externalPowerConnected = externalNumber?.boolValue ?? false
+        let voltage = voltageNumber.map { $0.doubleValue / 1_000 }
         // 电流带符号：放电时是负数
-        let current = (values["InstantAmperage"] as? NSNumber).map { Double($0.int64Value) / 1_000 }
-        let powerTelemetry = values["PowerTelemetryData"] as? [String: Any]
+        let current = currentNumber.map { Double($0.int64Value) / 1_000 }
         let systemLoad = (powerTelemetry?["SystemLoad"] as? NSNumber).map { $0.doubleValue / 1_000 }
         let adapterInput = (powerTelemetry?["SystemPowerIn"] as? NSNumber).map { $0.doubleValue / 1_000 }
+
+        var temperatureNumber = registryProperty(batteryService, "Temperature" as CFString) as? NSNumber
+        if temperatureNumber == nil, batteryUsesPackTemperature, batteryPackService != 0 {
+            let packData = registryProperty(batteryPackService, "BatteryData" as CFString) as? [String: Any]
+            temperatureNumber = packData?["Temperature"] as? NSNumber
+        }
+        if temperatureNumber == nil {
+            let batteryData = registryProperty(batteryService, "BatteryData" as CFString) as? [String: Any]
+            temperatureNumber = batteryData?["Temperature"] as? NSNumber
+        }
+        let temperature = temperatureNumber.map { $0.doubleValue / 100 }
 
         return PowerUsage(
             isExternalPowerConnected: externalPowerConnected,
             batteryTemperatureCelsius: temperature,
             cycleCount: cycleCount,
-            batteryHealth: batteryHealth,
-            batteryHealthPercent: batteryHealthPercent,
             voltageVolts: voltage,
             currentAmps: current,
             systemLoadWatts: systemLoad,
@@ -919,97 +883,46 @@ actor SystemSampler {
         )
     }
 
-    private static func loadGPUDevices() -> [GPUDeviceInfo] {
-        let metadata = loadGPUHardwareMetadata()
-        return MTLCopyAllDevices().map { device in
-            GPUDeviceInfo(
-                registryID: device.registryID,
-                name: device.name,
-                vendor: metadata?.vendor ?? (device.name.hasPrefix("Apple") ? "Apple" : "Unknown"),
-                coreCount: metadata?.name == device.name ? metadata?.coreCount : nil,
-                metalSupport: metadata?.name == device.name ? metadata?.metalSupport : nil,
-                hasUnifiedMemory: device.hasUnifiedMemory,
-                unifiedMemoryBytes: device.hasUnifiedMemory ? ProcessInfo.processInfo.physicalMemory : nil,
-                mainDisplayResolution: metadata?.name == device.name ? metadata?.mainDisplayResolution : nil,
-                mainDisplayDiagonalInches: metadata?.name == device.name ? metadata?.mainDisplayDiagonalInches : nil,
-                mainDisplayRefreshRateHertz: metadata?.name == device.name ? metadata?.mainDisplayRefreshRateHertz : nil
-            )
-        }
-    }
+    // MARK: - GPU
 
-    private static func loadGPUHardwareMetadata() -> GPUHardwareMetadata? {
-        let displayID = CGMainDisplayID()
-        let displayMode = CGDisplayCopyDisplayMode(displayID)
-        let displayResolution = displayMode.map { "\($0.pixelWidth) × \($0.pixelHeight)" }
-        let displayRefreshRate = displayMode.flatMap { $0.refreshRate > 0 ? $0.refreshRate : nil }
-        let displaySize = CGDisplayScreenSize(displayID)
-        let displayDiagonalInches = Double(hypot(displaySize.width, displaySize.height)) / 25.4
-        let displayOnlyMetadata = GPUHardwareMetadata(
-            name: nil,
-            vendor: nil,
-            coreCount: nil,
-            metalSupport: nil,
-            mainDisplayResolution: displayResolution,
-            mainDisplayDiagonalInches: displayDiagonalInches > 0 ? displayDiagonalInches : nil,
-            mainDisplayRefreshRateHertz: displayRefreshRate
-        )
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
-        process.arguments = ["SPDisplaysDataType", "-json", "-detailLevel", "mini"]
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0,
-                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let adapters = root["SPDisplaysDataType"] as? [[String: Any]],
-                  let adapter = adapters.first else { return displayOnlyMetadata }
-
-            let name = adapter["sppci_model"] as? String ?? adapter["_name"] as? String
-            let vendorToken = adapter["spdisplays_vendor"] as? String
-            let vendor = vendorToken?.localizedCaseInsensitiveContains("apple") == true ? "Apple" : vendorToken
-            let coreCount = (adapter["sppci_cores"] as? String).flatMap(Int.init)
-            let metalSupport = (adapter["spdisplays_mtlgpufamilysupport"] as? String).flatMap { value in
-                value.last.flatMap(\.wholeNumberValue).map { "Metal \($0)" }
+    /// 在低频外设刷新或当前列表为空时重新枚举：首次失败可自动重试，也能发现后来接入的 eGPU
+    private func refreshGPUServices() {
+        if let customMatch = probes?.matchGPUServices {
+            if let matched = customMatch() {
+                gpuAcceleratorServices = matched
             }
-            return GPUHardwareMetadata(
-                name: name,
-                vendor: vendor,
-                coreCount: coreCount,
-                metalSupport: metalSupport,
-                mainDisplayResolution: displayResolution,
-                mainDisplayDiagonalInches: displayDiagonalInches > 0 ? displayDiagonalInches : nil,
-                mainDisplayRefreshRateHertz: displayRefreshRate
-            )
-        } catch {
-            return displayOnlyMetadata
+            return
         }
-    }
 
-    private func sampleGPU() -> GPUUsage {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
             kIOMainPortDefault,
             IOServiceMatching("IOAccelerator"),
             &iterator
-        ) == KERN_SUCCESS else {
-            return GPUUsage()
-        }
+        ) == KERN_SUCCESS else { return }
         defer { IOObjectRelease(iterator) }
 
-        var utilization: Double?
-        var renderer: Double?
-        var tiler: Double?
-        var allocatedMemory: UInt64?
+        var matched: [io_service_t] = []
         var service = IOIteratorNext(iterator)
-
         while service != 0 {
-            defer {
-                IOObjectRelease(service)
-                service = IOIteratorNext(iterator)
+            matched.append(service)
+            service = IOIteratorNext(iterator)
+        }
+        for old in gpuAcceleratorServices { IOObjectRelease(old) }
+        gpuAcceleratorServices = matched
+    }
+
+    private func sampleGPU(allowRefreshIfEmpty: Bool) -> GPUUsage {
+        if allowRefreshIfEmpty, gpuAcceleratorServices.isEmpty {
+            refreshGPUServices()
+        }
+        var utilization: Double?
+        for service in gpuAcceleratorServices {
+            if let customRead = probes?.readGPUUtilization {
+                if let value = customRead(service) {
+                    utilization = max(utilization ?? 0, value)
+                }
+                continue
             }
             guard let value = IORegistryEntryCreateCFProperty(
                 service,
@@ -1019,59 +932,31 @@ actor SystemSampler {
             )?.takeRetainedValue() as? [String: Any] else {
                 continue
             }
-
             utilization = max(utilization ?? 0, (value["Device Utilization %"] as? NSNumber)?.doubleValue ?? 0)
-            renderer = max(renderer ?? 0, (value["Renderer Utilization %"] as? NSNumber)?.doubleValue ?? 0)
-            tiler = max(tiler ?? 0, (value["Tiler Utilization %"] as? NSNumber)?.doubleValue ?? 0)
-            if let bytes = value["Alloc system memory"] as? NSNumber {
-                allocatedMemory = max(allocatedMemory ?? 0, bytes.uint64Value)
-            }
         }
-
-        return GPUUsage(
-            utilizationPercent: utilization,
-            rendererPercent: renderer,
-            tilerPercent: tiler,
-            allocatedMemoryBytes: allocatedMemory
-        )
+        return GPUUsage(utilizationPercent: utilization)
     }
 
-    private func sampleHost() -> HostDetails {
-        guard let hostIdentity else { return HostDetails() }
-        var averages = [Double](repeating: 0, count: 3)
-        _ = getloadavg(&averages, 3)
-
-        return HostDetails(
-            name: hostIdentity.name,
-            model: hostIdentity.model,
-            chip: hostIdentity.chip,
-            operatingSystem: hostIdentity.operatingSystem,
-            kernel: hostIdentity.kernel,
-            uptime: ProcessInfo.processInfo.systemUptime,
-            loadAverages: averages,
-            processorCount: hostIdentity.processorCount,
-            efficiencyCores: hostIdentity.efficiencyCores
-        )
-    }
+    // MARK: - 主机信息（仅启动初始化一次）
 
     private static func loadHostIdentity() -> HostIdentity {
-        var system = utsname()
-        uname(&system)
-        var releaseField = system.release
-        let releaseCapacity = MemoryLayout.size(ofValue: releaseField)
-        let release = withUnsafePointer(to: &releaseField) { pointer in
-            pointer.withMemoryRebound(to: CChar.self, capacity: releaseCapacity) {
-                String(cString: $0)
-            }
-        }
-        return HostIdentity(
-            name: SCDynamicStoreCopyComputerName(nil, nil) as String? ?? ProcessInfo.processInfo.hostName,
+        let chip = sysctlString("machdep.cpu.brand_string") ?? "Apple Silicon"
+        let details = HostDetails(
+            // 电脑名称仅诊断导出按需通过 SystemSampler.computerName() 读取，避免冷启动阻塞
+            name: "",
             model: sysctlString("hw.model") ?? "Mac",
-            chip: sysctlString("machdep.cpu.brand_string") ?? "Apple Silicon",
+            chip: chip,
             operatingSystem: FanitoSystemInfo.versionDescription(language: .english),
-            kernel: "Darwin \(release)",
+            kernel: "Darwin",
+            uptime: ProcessInfo.processInfo.systemUptime,
+            loadAverages: [0, 0, 0],
             processorCount: ProcessInfo.processInfo.processorCount,
             efficiencyCores: loadEfficiencyCores()
+        )
+        return HostIdentity(
+            details: details,
+            isM3: chip.contains("M3"),
+            isIntel: chip.hasPrefix("Intel")
         )
     }
 

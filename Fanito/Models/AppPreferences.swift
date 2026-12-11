@@ -87,4 +87,27 @@ enum MenuBarFanValue: String, CaseIterable {
         case .slowest: values.min()
         }
     }
+
+    /// 直接从风扇数组计算目标转速，避免每次采样额外分配 `[Double]`
+    func rpm(of fans: [FanUsage]) -> Double? {
+        guard let first = fans.first?.revolutionsPerMinute else { return nil }
+        switch self {
+        case .fastest:
+            var best = first
+            for fan in fans.dropFirst() where fan.revolutionsPerMinute > best {
+                best = fan.revolutionsPerMinute
+            }
+            return best
+        case .average:
+            var sum = first
+            for fan in fans.dropFirst() { sum += fan.revolutionsPerMinute }
+            return sum / Double(fans.count)
+        case .slowest:
+            var best = first
+            for fan in fans.dropFirst() where fan.revolutionsPerMinute < best {
+                best = fan.revolutionsPerMinute
+            }
+            return best
+        }
+    }
 }

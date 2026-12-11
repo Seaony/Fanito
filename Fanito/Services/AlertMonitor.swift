@@ -12,30 +12,74 @@ final class AlertMonitor {
     private var lastNotification: [String: Date] = [:]
     private var exceededSince: [String: Date] = [:]
 
-    func evaluate(_ snapshot: SystemSnapshot) {
+    private var alertsEnabled = false
+    private var repeatAlerts = false
+    private var alertSounds = true
+    private var cpuThreshold = 85.0
+    private var memoryThreshold = 90.0
+    private var temperatureThreshold = 80.0
+    private var diskThreshold = 90.0
+    private var defaultsObserver: NSObjectProtocol?
+
+    init() {
+        reloadPreferences()
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reloadPreferences() }
+        }
+    }
+
+    deinit {
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+    }
+
+    private func reloadPreferences() {
         let defaults = UserDefaults.standard
-        let alertsEnabled = defaults.bool(forKey: PreferenceKey.notificationAlerts)
+        alertsEnabled = defaults.bool(forKey: PreferenceKey.notificationAlerts)
+        repeatAlerts = defaults.bool(forKey: PreferenceKey.repeatAlerts)
+        alertSounds = defaults.object(forKey: PreferenceKey.alertSounds) == nil
+            ? true : defaults.bool(forKey: PreferenceKey.alertSounds)
+        let cpu = defaults.double(forKey: PreferenceKey.cpuAlertThreshold)
+        cpuThreshold = cpu == 0 ? 85 : cpu
+        let memory = defaults.double(forKey: PreferenceKey.memoryAlertThreshold)
+        memoryThreshold = memory == 0 ? 90 : memory
+        let temp = defaults.double(forKey: PreferenceKey.temperatureAlertThreshold)
+        temperatureThreshold = temp == 0 ? 80 : temp
+        let disk = defaults.double(forKey: PreferenceKey.diskAlertThreshold)
+        diskThreshold = disk == 0 ? 90 : disk
+    }
+
+    func evaluate(_ snapshot: SystemSnapshot) {
+        guard alertsEnabled else {
+            if !activeAlerts.isEmpty || !exceededSince.isEmpty || !lastNotification.isEmpty {
+                activeAlerts.removeAll()
+                lastNotification.removeAll()
+                exceededSince.removeAll()
+            }
+            return
+        }
+
         evaluate(
             id: "cpu",
-            title: FanitoLocalization.string("CPU usage is high"),
+            titleKey: "CPU usage is high",
             value: snapshot.cpu.total,
-            enabled: alertsEnabled,
-            threshold: threshold(PreferenceKey.cpuAlertThreshold, fallback: 85)
+            threshold: cpuThreshold
         )
         evaluate(
             id: "memory",
-            title: FanitoLocalization.string("Memory usage is high"),
+            titleKey: "Memory usage is high",
             value: snapshot.memory.usedPercent,
-            enabled: alertsEnabled,
-            threshold: threshold(PreferenceKey.memoryAlertThreshold, fallback: 90)
+            threshold: memoryThreshold
         )
         if let temperature = snapshot.power.cpuTemperatureCelsius {
             evaluate(
                 id: "temperature",
-                title: FanitoLocalization.string("CPU temperature is high"),
+                titleKey: "CPU temperature is high",
                 value: temperature,
-                enabled: alertsEnabled,
-                threshold: threshold(PreferenceKey.temperatureAlertThreshold, fallback: 80),
+                threshold: temperatureThreshold,
                 unit: "°C"
             )
         } else {
@@ -43,39 +87,19 @@ final class AlertMonitor {
         }
         evaluate(
             id: "disk",
-            title: FanitoLocalization.string("System disk is nearly full"),
+            titleKey: "System disk is nearly full",
             value: snapshot.volumes.first { $0.mountPath == "/" }?.usedPercent ?? 0,
-            enabled: alertsEnabled,
-            threshold: threshold(PreferenceKey.diskAlertThreshold, fallback: 90)
+            threshold: diskThreshold
         )
-    }
-
-    /// `bool(forKey:)` reads an unset key as `false`, which would silence the
-    /// sound the settings screen shows as enabled by default.
-    private func flag(_ key: String, fallback: Bool) -> Bool {
-        let defaults = UserDefaults.standard
-        guard defaults.object(forKey: key) != nil else { return fallback }
-        return defaults.bool(forKey: key)
-    }
-
-    private func threshold(_ key: String, fallback: Double) -> Double {
-        let value = UserDefaults.standard.double(forKey: key)
-        return value == 0 ? fallback : value
     }
 
     private func evaluate(
         id: String,
-        title: String,
+        titleKey: String,
         value: Double,
-        enabled: Bool,
         threshold: Double,
         unit: String = "%"
     ) {
-        guard enabled else {
-            reset(id)
-            return
-        }
-
         guard value >= threshold else {
             reset(id)
             return
@@ -86,21 +110,14 @@ final class AlertMonitor {
         exceededSince[id] = since
         guard now.timeIntervalSince(since) >= Self.sustainInterval else { return }
 
-        let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: PreferenceKey.notificationAlerts) else {
-            activeAlerts.remove(id)
-            lastNotification.removeValue(forKey: id)
-            return
-        }
-        let shouldRepeat = defaults.bool(forKey: PreferenceKey.repeatAlerts)
-        let canRepeat = shouldRepeat && Date().timeIntervalSince(lastNotification[id] ?? .distantPast) >= 300
+        let canRepeat = repeatAlerts && now.timeIntervalSince(lastNotification[id] ?? .distantPast) >= 300
         guard !activeAlerts.contains(id) || canRepeat else { return }
 
         activeAlerts.insert(id)
-        lastNotification[id] = Date()
+        lastNotification[id] = now
 
         let content = UNMutableNotificationContent()
-        content.title = title
+        content.title = FanitoLocalization.string(titleKey)
         content.body = FanitoLocalization.format(
             "Now at %@%@; the configured threshold is %@%@.",
             // 向下取整，和设置里的「现在」一致
@@ -109,10 +126,10 @@ final class AlertMonitor {
             String(Int(threshold.rounded())),
             unit
         )
-        if flag(PreferenceKey.alertSounds, fallback: true) {
+        if alertSounds {
             content.sound = .default
         }
-        let request = UNNotificationRequest(identifier: "fanito.\(id).\(Date().timeIntervalSince1970)", content: content, trigger: nil)
+        let request = UNNotificationRequest(identifier: "fanito.\(id).\(now.timeIntervalSince1970)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
     }
 

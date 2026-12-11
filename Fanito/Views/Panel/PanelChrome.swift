@@ -68,13 +68,13 @@ struct PanelDivider: View {
 
 /// 底栏：开机运行时间 + 设置、退出
 struct PanelFooter: View {
+    let visibility: PanelVisibilityState
     var onOpenSettings: () -> Void
-    @EnvironmentObject private var monitor: SystemMonitor
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         HStack(spacing: 8) {
-            UptimeLabel(isRunning: monitor.isPanelVisible)
+            UptimeLabel(visibility: visibility)
             Spacer(minLength: 8)
             HStack(spacing: 6) {
                 footerButton("gearshape", title: "Settings", shortcut: "⌘,") {
@@ -114,11 +114,11 @@ struct PanelFooter: View {
 /// 开机运行时间：「已运行 X 天 X 小时 X 分钟 X 秒」，每秒走一次；不满一天不写天，不满一小时不写小时。
 /// 数字加粗、大一号（12pt，其余 11pt）、用主色，其余用次要色；面板关着时停走
 private struct UptimeLabel: View {
-    var isRunning: Bool
+    @ObservedObject var visibility: PanelVisibilityState
 
     var body: some View {
         Group {
-            if isRunning {
+            if visibility.isPanelVisible {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in uptime }
             } else {
                 uptime

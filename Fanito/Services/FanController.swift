@@ -587,6 +587,7 @@ final class FanController: ObservableObject {
         mode = initial
         needsInitialApply = initial != .automatic
         launchRestoreDeadline = ProcessInfo.processInfo.systemUptime + Self.launchRestoreTimeout
+        refreshThermalDemand()
         startBackend()
     }
 
@@ -779,6 +780,7 @@ final class FanController: ObservableObject {
     private func setMayHoldFans(_ value: Bool) {
         guard mayHoldFans != value else { return }
         defaults.set(value, forKey: Self.mayHoldFansKey)
+        refreshThermalDemand()
     }
 
     /// 启动后台通道：服务连接、睡眠唤醒、终止、回到前台。
@@ -995,6 +997,7 @@ final class FanController: ObservableObject {
         // 先记下「可能占着风扇」，写到一半 App 被结束时下次启动也知道要交还
         controlEngaged = true
         setMayHoldFans(true)
+        refreshThermalDemand()
         let client = helper
         Task { [weak self] in
             do {
@@ -1179,6 +1182,7 @@ final class FanController: ObservableObject {
         lastSentTargets = nil
         confirmedPercent = nil
         setMayHoldFans(false)
+        refreshThermalDemand()
         if mode == .automatic { persistConfirmedMode() }
         if let reason = pendingHandBackReason {
             pendingHandBackReason = nil
@@ -1272,13 +1276,15 @@ final class FanController: ObservableObject {
         return curve(for: id).sensor.temperature(in: reading)
     }
 
-    /// 让采样器知道现在需要多频繁地读温度：只有预设在跑时才加快。
+    /// 让采样器知道现在需要多频繁地读温度以及是否要读风扇控制状态：
+    /// 只有预设在跑时才加快温度；只有接管中或可能残留手动状态时才每次读 Ftst 和 F%dmd。
     private func refreshThermalDemand() {
         var demand = FanThermalDemand.Demand()
         if case .preset(let id) = mode {
             demand.needsLiveChipTemperature = true
             demand.needsLiveSSDTemperature = curve(for: id).sensor == .ssd
         }
+        demand.needsFanControlState = mode != .automatic || controlEngaged || isControlling || mayHoldFans
         FanThermalDemand.set(demand)
     }
 

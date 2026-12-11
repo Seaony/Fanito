@@ -8,8 +8,10 @@ struct SystemBlockView: View {
     var isGhost = false
     var isLifted = false
     @State private var isHovered = false
-    /// 指针在小图上的横坐标，柱和条据此加亮并显示浮层
-    @State private var hoverX: CGFloat?
+
+    private static let numberFont = Font.system(size: 12, weight: .semibold).monospacedDigit()
+    private static let unitFont = Font.system(size: 11)
+    private static let plainFont = Font.system(size: 12, weight: .semibold)
 
     private var snapshot: SystemSnapshot { monitor.snapshot }
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 12, style: .continuous) }
@@ -177,7 +179,7 @@ struct SystemBlockView: View {
             func flush() {
                 guard !run.isEmpty else { return }
                 var part = AttributedString(run)
-                part.font = runIsNumber ? .system(size: 12, weight: .semibold).monospacedDigit() : .system(size: 11)
+                part.font = runIsNumber ? numberFont : unitFont
                 part.foregroundColor = runIsNumber ? color : unitColor
                 styled += part
                 run = ""
@@ -191,7 +193,7 @@ struct SystemBlockView: View {
             flush()
         } else {
             styled = AttributedString(text)
-            styled.font = .system(size: 12, weight: .semibold)
+            styled.font = plainFont
             styled.foregroundColor = color
         }
         return Text(styled).lineLimit(1)
@@ -201,15 +203,15 @@ struct SystemBlockView: View {
         snapshot.volumes.first { $0.mountPath == "/" } ?? snapshot.volumes.first
     }
 
-    // MARK: 小图
+    // MARK: 小图（独立子视图隔离悬停状态，避免悬停移动重绘标题行与整块）
 
     @ViewBuilder
     private var graphic: some View {
         switch id {
         case .cpu:
-            coreBars
+            CoreBarsGraphic(loads: snapshot.cpu.perCore, efficiencyCores: snapshot.host.efficiencyCores)
         case .memory:
-            memoryCells
+            MemoryCellsGraphic(memory: snapshot.memory)
         case .gpu:
             HistorySparkline(
                 series: [HistorySeries(name: "GPU", values: monitor.gpuHistory, showsFill: true, format: PanelFormat.percent)],
@@ -218,85 +220,106 @@ struct SystemBlockView: View {
             )
             .frame(height: 24)
         case .network:
-            networkLights
+            NetworkLightsGraphic(
+                dates: monitor.recentHistoryDates,
+                downloads: monitor.downloadHistory,
+                uploads: monitor.uploadHistory,
+                isVisible: monitor.isPanelVisible
+            )
         case .storage:
-            diskActivityBars
+            DiskActivityGraphic(
+                dates: monitor.recentHistoryDates,
+                reads: monitor.diskReadHistory,
+                writes: monitor.diskWriteHistory,
+                isVisible: monitor.isPanelVisible
+            )
         case .power:
-            powerFlow
+            PowerFlowBlockGraphic(power: snapshot.power, isVisible: monitor.isPanelVisible)
         }
     }
+}
 
-    /// 记录指针横坐标，小图据此加亮并显示浮层
-    private func hoverTracked<Content: View>(_ content: Content) -> some View {
-        content.overlay {
-            Color.clear
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let location): hoverX = location.x
-                    case .ended: hoverX = nil
-                    }
-                }
-        }
-        .onDisappear { hoverX = nil }
-    }
+// MARK: - CPU 核心柱（独立子视图隔离悬停 + GPU scaleEffect 零嵌套 GeometryReader，保留 0.24s 数据动画）
 
-    /// 每核小柱：左边性能核、右边能效核，两组之间留空；没有分组信息（Intel）时就是一组。悬停的那根加亮
-    private var coreBars: some View {
-        let loads = snapshot.cpu.perCore
-        let efficiency = Set(snapshot.host.efficiencyCores)
-        let performance = loads.indices.filter { !efficiency.contains($0) }
-        let efficient = loads.indices.filter { efficiency.contains($0) }
-        let grouped = !performance.isEmpty && !efficient.isEmpty
-        let bars = performance.enumerated().map {
-            CoreBar(kind: grouped ? .performance : .plain, number: $0.offset + 1, load: loads[$0.element])
-        } + efficient.enumerated().map {
-            CoreBar(kind: grouped ? .efficiency : .plain, number: $0.offset + 1, load: loads[$0.element])
-        }
-        return hoverTracked(GeometryReader { proxy in
-            // 柱间 2pt，两组之间 5pt
-            let extraGap: CGFloat = grouped ? 3 : 0
-            let barWidth = max(1, (proxy.size.width - CGFloat(max(0, bars.count - 1)) * 2 - extraGap)
-                / CGFloat(max(1, bars.count)))
-            let centerX = { (index: Int) -> CGFloat in
-                CGFloat(index) * (barWidth + 2) + (grouped && index >= performance.count ? extraGap : 0) + barWidth / 2
-            }
-            let hovered = hoverX.flatMap { x in bars.indices.min { abs(centerX($0) - x) < abs(centerX($1) - x) } }
-            HStack(spacing: 0) {
-                ForEach(bars.indices, id: \.self) { index in
-                    coreBar(bars[index].load, highlighted: index == hovered, dimmed: hovered != nil && index != hovered)
-                        .frame(width: barWidth)
-                        .padding(.leading, index == 0 ? 0 : 2 + (grouped && index == performance.count ? extraGap : 0))
-                }
-                Spacer(minLength: 0)
-            }
-            .fanitoAnimation(FanitoMotion.data, value: loads)
-            .chartTooltip(hovered.map { coreTooltip(bars[$0]) }, at: hovered.map(centerX) ?? 0, width: proxy.size.width)
-        })
-        .frame(height: 24)
-    }
+private struct CoreBarsGraphic: View {
+    let loads: [Double]
+    let efficiencyCores: [Int]
+    @State private var hoveredIndex: Int?
 
     private struct CoreBar {
         enum Kind { case performance, efficiency, plain }
         let kind: Kind
-        /// 组内从 1 开始的编号
         let number: Int
         let load: Double
     }
 
-    /// 悬停时指着的那根全亮，其余压暗
-    private func coreBar(_ load: Double, highlighted: Bool, dimmed: Bool) -> some View {
-        RoundedRectangle(cornerRadius: 2, style: .continuous)
-            .fill(highlighted ? FanitoPalette.foreground.opacity(0.32) : FanitoPalette.track)
-            .overlay(alignment: .bottom) {
-                GeometryReader { proxy in
-                    Rectangle()
-                        .fill(FanitoPalette.foreground.opacity(highlighted ? 1 : (0.35 + load / 140) * (dimmed ? 0.45 : 1)))
-                        .frame(height: proxy.size.height * min(1, max(0, load / 100)))
-                        .frame(maxHeight: .infinity, alignment: .bottom)
-                }
+    var body: some View {
+        let efficiency = Set(efficiencyCores)
+        let performance = loads.indices.filter { !efficiency.contains($0) }
+        let efficient = loads.indices.filter { efficiency.contains($0) }
+        let grouped = !performance.isEmpty && !efficient.isEmpty
+        var bars: [CoreBar] = []
+        bars.reserveCapacity(loads.count)
+        for (offset, coreIdx) in performance.enumerated() {
+            bars.append(CoreBar(kind: grouped ? .performance : .plain, number: offset + 1, load: loads[coreIdx]))
+        }
+        for (offset, coreIdx) in efficient.enumerated() {
+            bars.append(CoreBar(kind: grouped ? .efficiency : .plain, number: offset + 1, load: loads[coreIdx]))
+        }
+        let perfCount = performance.count
+
+        return GeometryReader { proxy in
+            let extraGap: CGFloat = grouped ? 3 : 0
+            let barWidth = max(1, (proxy.size.width - CGFloat(max(0, bars.count - 1)) * 2 - extraGap)
+                / CGFloat(max(1, bars.count)))
+            let barX: (Int) -> CGFloat = { index in
+                CGFloat(index) * (barWidth + 2) + (grouped && index >= perfCount ? extraGap : 0)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+            let validHover = hoveredIndex.flatMap { bars.indices.contains($0) ? $0 : nil }
+
+            HStack(spacing: 0) {
+                ForEach(bars.indices, id: \.self) { index in
+                    let load = bars[index].load
+                    let highlighted = index == validHover
+                    let dimmed = validHover != nil && !highlighted
+                    let fraction = min(1, max(0, load / 100))
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(highlighted ? FanitoPalette.foreground.opacity(0.32) : FanitoPalette.track)
+                        .overlay {
+                            Rectangle()
+                                .fill(FanitoPalette.foreground.opacity(highlighted ? 1 : (0.35 + load / 140) * (dimmed ? 0.45 : 1)))
+                                .scaleEffect(x: 1, y: fraction, anchor: .bottom)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+                        .frame(width: barWidth)
+                        .padding(.leading, index == 0 ? 0 : 2 + (grouped && index == perfCount ? extraGap : 0))
+                }
+                Spacer(minLength: 0)
+            }
+            .fanitoAnimation(FanitoMotion.data, value: loads)
+            .chartTooltip(
+                validHover.map { coreTooltip(bars[$0]) },
+                at: validHover.map { barX($0) + barWidth / 2 } ?? 0,
+                width: proxy.size.width
+            )
+            .overlay {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            let nearest = bars.indices.min {
+                                abs(barX($0) + barWidth / 2 - location.x) < abs(barX($1) + barWidth / 2 - location.x)
+                            }
+                            if hoveredIndex != nearest { hoveredIndex = nearest }
+                        case .ended:
+                            if hoveredIndex != nil { hoveredIndex = nil }
+                        }
+                    }
+            }
+        }
+        .onDisappear { hoveredIndex = nil }
+        .frame(height: 24)
     }
 
     private func coreTooltip(_ bar: CoreBar) -> ChartTooltip {
@@ -307,149 +330,236 @@ struct SystemBlockView: View {
         }
         return ChartTooltip(rows: [.init(name: name, value: PanelFormat.percent(bar.load))])
     }
+}
 
-    /// 内存方格阵：32 格、每格是总内存的 1/32，从左往右按列填应用、固定、压缩；悬停指到哪一类就加亮那一类
-    private var memoryCells: some View {
-        let memory = snapshot.memory
+// MARK: - 内存方格阵（独立子视图隔离悬停，保留 0.24s 颜色过渡动画）
+
+private struct MemoryCellsGraphic: View {
+    let memory: MemoryUsage
+    @State private var hoveredColumn: Int?
+
+    private static let columns = 16
+    private static let opacities: [Double] = [0.85, 0.5, 0.28]
+
+    var body: some View {
         let total = Double(max(1, memory.totalBytes))
         let wired = memory.wiredBytes
         let compressed = memory.compressedBytes
         let apps = memory.usedBytes > wired + compressed ? memory.usedBytes - wired - compressed : 0
-        let columns = 16
-        // 三类各自累计到第几格，四舍五入到整格
-        let ends = [apps, apps + wired, apps + wired + compressed].map {
-            Int((Double($0) / total * Double(columns * 2)).rounded())
+        let end0 = Int((Double(apps) / total * Double(Self.columns * 2)).rounded())
+        let end1 = Int((Double(apps + wired) / total * Double(Self.columns * 2)).rounded())
+        let end2 = Int((Double(apps + wired + compressed) / total * Double(Self.columns * 2)).rounded())
+        let kindOf: (Int) -> Int? = { cell in
+            if cell < end0 { return 0 }
+            if cell < end1 { return 1 }
+            if cell < end2 { return 2 }
+            return nil
         }
-        let kind = { (cell: Int) in ends.firstIndex { cell < $0 } }
-        let opacities = [0.85, 0.5, 0.28]
-        return hoverTracked(GeometryReader { proxy in
+
+        return GeometryReader { proxy in
             let gap: CGFloat = 2
-            let cellWidth = (proxy.size.width - gap * CGFloat(columns - 1)) / CGFloat(columns)
-            // 一列上下两格，按指针所在列上面那格的类别算
-            let hovered = hoverX.flatMap { x in kind(min(columns - 1, max(0, Int(x / (cellWidth + gap)))) * 2) }
+            let cellWidth = (proxy.size.width - gap * CGFloat(Self.columns - 1)) / CGFloat(Self.columns)
+            let hoveredKind = hoveredColumn.flatMap { kindOf($0 * 2) }
+
             HStack(spacing: gap) {
-                ForEach(0..<columns, id: \.self) { column in
+                ForEach(0..<Self.columns, id: \.self) { column in
                     VStack(spacing: gap) {
                         ForEach(0..<2, id: \.self) { row in
                             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                .fill(kind(column * 2 + row).map {
-                                    FanitoPalette.foreground.opacity(min(1, opacities[$0] + ($0 == hovered ? 0.15 : 0)))
+                                .fill(kindOf(column * 2 + row).map {
+                                    FanitoPalette.foreground.opacity(min(1, Self.opacities[$0] + ($0 == hoveredKind ? 0.15 : 0)))
                                 } ?? FanitoPalette.track)
                         }
                     }
                 }
             }
-            .chartTooltip(hoverX == nil ? nil : ChartTooltip(
+            .fanitoAnimation(FanitoMotion.data, value: memory.usedBytes)
+            .chartTooltip(hoveredColumn == nil ? nil : ChartTooltip(
                 title: FanitoLocalization.format("%@ of %@ used", PanelFormat.bytes(memory.usedBytes), PanelFormat.bytes(memory.totalBytes)),
                 rows: [
-                    .init(name: FanitoLocalization.string("App memory"), value: PanelFormat.bytes(apps), isEmphasized: hovered == 0),
-                    .init(name: FanitoLocalization.string("Wired memory"), value: PanelFormat.bytes(wired), isEmphasized: hovered == 1),
-                    .init(name: FanitoLocalization.string("Compressed"), value: PanelFormat.bytes(compressed), isEmphasized: hovered == 2),
+                    .init(name: FanitoLocalization.string("App memory"), value: PanelFormat.bytes(apps), isEmphasized: hoveredKind == 0),
+                    .init(name: FanitoLocalization.string("Wired memory"), value: PanelFormat.bytes(wired), isEmphasized: hoveredKind == 1),
+                    .init(name: FanitoLocalization.string("Compressed"), value: PanelFormat.bytes(compressed), isEmphasized: hoveredKind == 2),
                 ]
-            ), at: hoverX ?? 0, width: proxy.size.width)
-        })
+            ), at: hoveredColumn.map { CGFloat($0) * (cellWidth + gap) + cellWidth / 2 } ?? 0, width: proxy.size.width)
+            .overlay {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            let col = min(Self.columns - 1, max(0, Int(location.x / (cellWidth + gap))))
+                            if hoveredColumn != col { hoveredColumn = col }
+                        case .ended:
+                            if hoveredColumn != nil { hoveredColumn = nil }
+                        }
+                    }
+            }
+        }
+        .onDisappear { hoveredColumn = nil }
         .frame(height: 24)
-        .fanitoAnimation(FanitoMotion.data, value: memory.usedBytes)
     }
+}
 
-    /// 磁盘最近 30 次采样的读写：一次一根柱，中线往上是读、往下是写，最新的在最右；悬停的那根加亮，其余压暗
-    private var diskActivityBars: some View {
-        let slots = 30
-        let dates = Array(monitor.recentHistoryDates.suffix(slots))
-        let reads = Array(monitor.diskReadHistory.suffix(slots))
-        let writes = Array(monitor.diskWriteHistory.suffix(slots))
-        let count = min(dates.count, reads.count, writes.count)
-        // 采样不满 30 次时从右边排起
-        let first = slots - count
-        // 纵轴至少 1 MB/s，空闲时几 KB 的读写不会顶满
-        let top = max((reads + writes).max() ?? 0, 1_000_000)
-        return hoverTracked(GeometryReader { proxy in
-            let slot = proxy.size.width / CGFloat(slots)
+// MARK: - 磁盘读写柱（单个 Canvas 替代 60 个 RoundedRectangle）
+
+private struct DiskActivityGraphic: View {
+    let dates: [Date]
+    let reads: [Double]
+    let writes: [Double]
+    let isVisible: Bool
+    @State private var hoveredSlot: Int?
+
+    private static let slots = 30
+
+    var body: some View {
+        let totalCount = min(dates.count, reads.count, writes.count)
+        let startIdx = max(0, totalCount - Self.slots)
+        let count = totalCount - startIdx
+        let first = Self.slots - count
+        var top = 1_000_000.0
+        for i in startIdx..<totalCount {
+            if reads[i] > top { top = reads[i] }
+            if writes[i] > top { top = writes[i] }
+        }
+        let slideDates = count > 0 ? Array(dates[startIdx..<totalCount]) : []
+
+        return GeometryReader { proxy in
+            let slot = proxy.size.width / CGFloat(Self.slots)
             let barWidth = max(1, slot - 1.6)
             let middle: CGFloat = 13
-            let hovered = hoverX.flatMap { x -> Int? in
-                let index = Int(x / slot) - first
-                return (0..<count).contains(index) ? index : nil
-            }
-            ZStack(alignment: .topLeading) {
-                ForEach(0..<count, id: \.self) { index in
+            let hovered = hoveredSlot.flatMap { (0..<count).contains($0) ? $0 : nil }
+
+            Canvas { context, size in
+                let downSpace = size.height - middle - 1
+                for index in 0..<count {
+                    let src = startIdx + index
                     let lit = index == hovered
-                    let dim = hovered != nil && !lit ? 0.45 : 1
-                    let up = max(1, CGFloat(reads[index] / top) * (middle - 1))
-                    let down = max(1, CGFloat(writes[index] / top) * (proxy.size.height - middle - 1))
+                    let dim = hovered != nil && !lit ? 0.45 : 1.0
+                    let up = max(1, CGFloat(reads[src] / top) * (middle - 1))
+                    let down = max(1, CGFloat(writes[src] / top) * downSpace)
                     let x = CGFloat(first + index) * slot
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(FanitoPalette.foreground.opacity(lit ? 1 : 0.72 * dim))
-                        .frame(width: barWidth, height: up)
-                        .offset(x: x, y: middle - up)
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(FanitoPalette.foreground.opacity(lit ? 0.6 : 0.32 * dim))
-                        .frame(width: barWidth, height: down)
-                        .offset(x: x, y: middle + 1)
+                    context.fill(
+                        Path(roundedRect: CGRect(x: x, y: middle - up, width: barWidth, height: up), cornerRadius: 1, style: .continuous),
+                        with: .color(FanitoPalette.foreground.opacity(lit ? 1 : 0.72 * dim))
+                    )
+                    context.fill(
+                        Path(roundedRect: CGRect(x: x, y: middle + 1, width: barWidth, height: down), cornerRadius: 1, style: .continuous),
+                        with: .color(FanitoPalette.foreground.opacity(lit ? 0.6 : 0.32 * dim))
+                    )
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .historySlide(dates: dates, step: slot, isActive: monitor.isPanelVisible && hoverX == nil)
+            .historySlide(dates: slideDates, step: slot, isActive: isVisible && hovered == nil)
             .chartTooltip(hovered.map { index in
-                ChartTooltip(title: ChartTooltip.time(dates[index]), rows: [
-                    .init(name: FanitoLocalization.string("Read"), value: PanelFormat.rate(reads[index])),
-                    .init(name: FanitoLocalization.string("Write"), value: PanelFormat.rate(writes[index])),
+                let src = startIdx + index
+                return ChartTooltip(title: ChartTooltip.time(dates[src]), rows: [
+                    .init(name: FanitoLocalization.string("Read"), value: PanelFormat.rate(reads[src])),
+                    .init(name: FanitoLocalization.string("Write"), value: PanelFormat.rate(writes[src])),
                 ])
             }, at: hovered.map { CGFloat(first + $0) * slot + barWidth / 2 } ?? 0, width: proxy.size.width)
-        })
+            .overlay {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            let index = Int(location.x / slot) - first
+                            let resolved = (0..<count).contains(index) ? index : nil
+                            if hoveredSlot != resolved { hoveredSlot = resolved }
+                        case .ended:
+                            if hoveredSlot != nil { hoveredSlot = nil }
+                        }
+                    }
+            }
+        }
+        .onDisappear { hoveredSlot = nil }
         .frame(height: 24)
     }
+}
 
-    /// 网络指示灯：上排下载、下排上传，最近 30 次采样一次一个点，最新的在最右；
-    /// 流量越大越亮（按对数，1 KB/s 到 50 MB/s），不到 1 KB/s 是暗点。悬停的那一列加亮，其余压暗
-    private var networkLights: some View {
-        let slots = 30
-        let dates = Array(monitor.recentHistoryDates.suffix(slots))
-        let downloads = Array(monitor.downloadHistory.suffix(slots))
-        let uploads = Array(monitor.uploadHistory.suffix(slots))
-        let count = min(dates.count, downloads.count, uploads.count)
-        // 采样不满 30 次时从右边排起
-        let first = slots - count
-        let level = { (rate: Double) in min(1, log10(rate / 1_000) / log10(50_000)) }
-        return hoverTracked(GeometryReader { proxy in
-            let slot = proxy.size.width / CGFloat(slots)
-            let hovered = hoverX.flatMap { x -> Int? in
-                let index = Int(x / slot) - first
-                return (0..<count).contains(index) ? index : nil
-            }
-            ZStack(alignment: .topLeading) {
-                ForEach(0..<slots, id: \.self) { column in
+// MARK: - 网络指示灯（单个 Canvas 替代 60 个 Circle）
+
+private struct NetworkLightsGraphic: View {
+    let dates: [Date]
+    let downloads: [Double]
+    let uploads: [Double]
+    let isVisible: Bool
+    @State private var hoveredSlot: Int?
+
+    private static let slots = 30
+    private static let invLogRange = 1.0 / log10(50_000.0)
+
+    var body: some View {
+        let totalCount = min(dates.count, downloads.count, uploads.count)
+        let startIdx = max(0, totalCount - Self.slots)
+        let count = totalCount - startIdx
+        let first = Self.slots - count
+        let slideDates = count > 0 ? Array(dates[startIdx..<totalCount]) : []
+
+        return GeometryReader { proxy in
+            let slot = proxy.size.width / CGFloat(Self.slots)
+            let hovered = hoveredSlot.flatMap { (0..<count).contains($0) ? $0 : nil }
+
+            Canvas { context, _ in
+                for column in 0..<Self.slots {
                     let index = column - first
                     let lit = index == hovered
-                    let dim = hovered != nil && !lit ? 0.45 : 1
-                    ForEach(0..<2, id: \.self) { row in
-                        let rate = index >= 0 ? (row == 0 ? downloads[index] : uploads[index]) : 0
+                    let dim = hovered != nil && !lit ? 0.45 : 1.0
+                    let cx = (CGFloat(column) + 0.5) * slot
+                    for row in 0..<2 {
+                        let rate = index >= 0 ? (row == 0 ? downloads[startIdx + index] : uploads[startIdx + index]) : 0
                         let base = row == 0 ? 0.75 : 0.55
-                        Circle()
-                            .fill(rate < 1_000
-                                ? (lit ? FanitoPalette.foreground.opacity(0.32) : FanitoPalette.track)
-                                : FanitoPalette.foreground.opacity(lit ? 1 : (0.25 + base * level(rate)) * dim))
-                            .frame(width: 4.5, height: 4.5)
-                            .position(x: (CGFloat(column) + 0.5) * slot, y: row == 0 ? 6 : 18)
+                        let color: Color
+                        if rate < 1_000 {
+                            color = lit ? FanitoPalette.foreground.opacity(0.32) : FanitoPalette.track
+                        } else {
+                            let level = min(1, log10(rate / 1_000) * Self.invLogRange)
+                            color = FanitoPalette.foreground.opacity(lit ? 1 : (0.25 + base * level) * dim)
+                        }
+                        let cy: CGFloat = row == 0 ? 6 : 18
+                        context.fill(
+                            Path(ellipseIn: CGRect(x: cx - 2.25, y: cy - 2.25, width: 4.5, height: 4.5)),
+                            with: .color(color)
+                        )
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .historySlide(dates: dates, step: slot, isActive: monitor.isPanelVisible && hoverX == nil)
+            .historySlide(dates: slideDates, step: slot, isActive: isVisible && hovered == nil)
             .chartTooltip(hovered.map { index in
-                ChartTooltip(title: ChartTooltip.time(dates[index]), rows: [
-                    .init(name: FanitoLocalization.string("Download"), value: PanelFormat.rate(downloads[index])),
-                    .init(name: FanitoLocalization.string("Upload"), value: PanelFormat.rate(uploads[index])),
+                let src = startIdx + index
+                return ChartTooltip(title: ChartTooltip.time(dates[src]), rows: [
+                    .init(name: FanitoLocalization.string("Download"), value: PanelFormat.rate(downloads[src])),
+                    .init(name: FanitoLocalization.string("Upload"), value: PanelFormat.rate(uploads[src])),
                 ])
             }, at: hovered.map { (CGFloat(first + $0) + 0.5) * slot } ?? 0, width: proxy.size.width)
-        })
+            .overlay {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            let index = Int(location.x / slot) - first
+                            let resolved = (0..<count).contains(index) ? index : nil
+                            if hoveredSlot != resolved { hoveredSlot = resolved }
+                        case .ended:
+                            if hoveredSlot != nil { hoveredSlot = nil }
+                        }
+                    }
+            }
+        }
+        .onDisappear { hoveredSlot = nil }
         .frame(height: 24)
     }
+}
 
-    /// 功率流向：左边插头进来多少瓦，中间整机用多少瓦，右边电池充放多少瓦；台式机只有插头到 Mac。
-    /// 充电那段是绿色，插着电还在吃电池时电池瓦数标红；悬停的那段瓦数加亮
-    private var powerFlow: some View {
-        let power = snapshot.power
+// MARK: - 功率流向（隔离悬停段 0/1/2）
+
+private struct PowerFlowBlockGraphic: View {
+    let power: PowerUsage
+    let isVisible: Bool
+    @State private var hoveredPart: Int?
+
+    var body: some View {
         let hasBattery = power.batteryPercent != nil
         let plugged = power.isExternalPowerConnected
         let battery = power.batteryWatts ?? 0
@@ -458,17 +568,14 @@ struct SystemBlockView: View {
         let wire = FanitoPalette.foreground.opacity(0.45)
         let spark = FanitoPalette.foreground.opacity(0.95)
         let iconColor = { (active: Bool) in active ? FanitoPalette.foregroundSecondary : FanitoPalette.foregroundQuaternary }
-        let textColor = { (active: Bool, lit: Bool) in
-            lit ? FanitoPalette.foreground : iconColor(active)
-        }
-        return hoverTracked(GeometryReader { proxy in
-            // 指针落在哪一段：插头、整机、电池（台式机只有前两段）
-            let parts = hasBattery ? 3 : 2
-            let hovered = hoverX.map { min(parts - 1, max(0, Int($0 / proxy.size.width * CGFloat(parts)))) }
+        let textColor = { (active: Bool, lit: Bool) in lit ? FanitoPalette.foreground : iconColor(active) }
+        let parts = hasBattery ? 3 : 2
+
+        return GeometryReader { proxy in
             var nodes: [PowerFlowGraphic.Node] = [
                 .init(symbol: "powerplug.fill", symbolSize: 10,
                       text: hasBattery ? (plugged ? Self.watts(power.adapterInputWatts) : "—") : nil,
-                      iconColor: iconColor(plugged), textColor: textColor(plugged, hovered == 0)),
+                      iconColor: iconColor(plugged), textColor: textColor(plugged, hoveredPart == 0)),
                 .init(symbol: hasBattery ? "laptopcomputer" : "desktopcomputer", symbolSize: 11,
                       text: Self.watts(power.systemLoadWatts),
                       iconColor: FanitoPalette.foreground, textColor: FanitoPalette.foreground, isMain: true),
@@ -480,15 +587,30 @@ struct SystemBlockView: View {
                     text: (charging ? "+" : "") + Self.watts(abs(battery)),
                     iconColor: iconColor(charging || draining),
                     textColor: charging ? FanitoPalette.green : plugged && draining ? FanitoPalette.red
-                        : textColor(charging || draining, hovered == 2)
+                        : textColor(charging || draining, hoveredPart == 2)
                 ))
                 links.append(.init(direction: charging ? 1 : draining ? -1 : 0,
                                    color: charging ? FanitoPalette.green : wire,
                                    pulse: charging ? FanitoPalette.green : spark))
             }
-            return PowerFlowGraphic(nodes: nodes, links: links, isVisible: monitor.isPanelVisible)
-                .chartTooltip(hovered.map { powerTooltip(power, emphasized: $0) }, at: hoverX ?? 0, width: proxy.size.width)
-        })
+            let tooltipX = hoveredPart.map { (CGFloat($0) + 0.5) / CGFloat(parts) * proxy.size.width } ?? 0
+            return PowerFlowGraphic(nodes: nodes, links: links, isVisible: isVisible)
+                .chartTooltip(hoveredPart.map { powerTooltip(power, emphasized: $0) }, at: tooltipX, width: proxy.size.width)
+                .overlay {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let location):
+                                let part = min(parts - 1, max(0, Int(location.x / max(1, proxy.size.width) * CGFloat(parts))))
+                                if hoveredPart != part { hoveredPart = part }
+                            case .ended:
+                                if hoveredPart != nil { hoveredPart = nil }
+                            }
+                        }
+                }
+        }
+        .onDisappear { hoveredPart = nil }
         .frame(height: 24)
     }
 
