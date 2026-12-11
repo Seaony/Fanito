@@ -1,0 +1,139 @@
+import Foundation
+@testable import Fanito
+
+/// 挂起一次服务调用，直到测试放行（模拟写入卡在 Ftst 解锁、服务迟迟不回话）。
+nonisolated final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if isOpen {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiters.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    func open() {
+        lock.lock()
+        isOpen = true
+        let pending = waiters
+        waiters = []
+        lock.unlock()
+        pending.forEach { $0.resume() }
+    }
+}
+
+/// 假的特权服务：记下收到的写入和交还，按排好的结果回复；没排结果时一律成功。
+nonisolated final class FakeHelper: FanHelperControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _onConnectionReset: (@Sendable () -> Void)?
+    private var _writes: [[Int: Float]] = []
+    private var _restores = 0
+    private var writeOutcomes: [Error?] = []
+    private var restoreOutcomes: [Error?] = []
+    private var _writeGate: Gate?
+    private var _buildGate: Gate?
+
+    var onConnectionReset: (@Sendable () -> Void)? {
+        get { lock.withLock { _onConnectionReset } }
+        set { lock.withLock { _onConnectionReset = newValue } }
+    }
+
+    /// 收到的每一批目标转速。
+    var writes: [[Int: Float]] { lock.withLock { _writes } }
+    /// 收到的交还请求数（含退出时的同步交还）。
+    var restores: Int { lock.withLock { _restores } }
+
+    /// 之后的写入在放行前一直挂着。
+    var writeGate: Gate? {
+        get { lock.withLock { _writeGate } }
+        set { lock.withLock { _writeGate = newValue } }
+    }
+
+    /// 版本查询（确认服务可用）在放行前一直挂着。
+    var buildGate: Gate? {
+        get { lock.withLock { _buildGate } }
+        set { lock.withLock { _buildGate = newValue } }
+    }
+
+    /// 给接下来的写入排结果：nil 是成功，否则抛出这个错误。
+    func queueWrites(_ outcomes: Error?...) {
+        lock.withLock { writeOutcomes += outcomes }
+    }
+
+    func queueRestores(_ outcomes: Error?...) {
+        lock.withLock { restoreOutcomes += outcomes }
+    }
+
+    func setExpectedFanCount(_ count: Int) {}
+
+    func setFanTargets(_ targets: [Int: Float]) async throws {
+        let gate = lock.withLock { () -> Gate? in
+            _writes.append(targets)
+            return _writeGate
+        }
+        if let gate { await gate.wait() }
+        let outcome = lock.withLock { () -> Error? in writeOutcomes.isEmpty ? nil : writeOutcomes.removeFirst() }
+        if let outcome { throw outcome }
+    }
+
+    func restoreAutomatic() async throws {
+        let outcome = lock.withLock { () -> Error? in
+            _restores += 1
+            return restoreOutcomes.isEmpty ? nil : restoreOutcomes.removeFirst()
+        }
+        if let outcome { throw outcome }
+    }
+
+    func runningBuild() async throws -> String {
+        if let gate = buildGate { await gate.wait() }
+        return "1"
+    }
+
+    func restoreAutomaticBlocking(timeout: TimeInterval) -> Bool {
+        lock.withLock { _restores += 1 }
+        return true
+    }
+}
+
+/// 假的服务注册管理：注册状态由测试直接设置。
+@MainActor
+final class FakeServiceManager: FanServiceControlling {
+    var status: FanServiceRegistration = .enabled
+
+    func refresh() -> FanServiceRegistration { status }
+    func register() throws {}
+    func openSettings() {}
+    func needsReRegistration(runningBuild: String?) -> Bool { false }
+    func markCurrentBundleRegistered() {}
+    func reRegister() async throws {}
+}
+
+/// 服务回复的几种失败。
+nonisolated enum FakeFailure {
+    /// 普通的 SMC 写入失败（不是锁定）。
+    static var smc: Error {
+        HelperClientError(message: HelperControlFailure(
+            code: .smcOperationFailed, smcKey: "F0Tg", resultCode: 1, message: "test write failure"
+        ).encodedReply())
+    }
+
+    /// Mac 正在睡眠，服务拒绝接管。
+    static var sleeping: Error {
+        HelperClientError(message: HelperControlFailure(code: .systemSleeping, message: "test sleeping").encodedReply())
+    }
+
+    /// 交还后读回仍是手动。
+    static var handBackRefused: Error {
+        HelperClientError(message: HelperControlFailure(
+            code: .handBackRefused, fanIndex: 0, message: "test hand-back refused"
+        ).encodedReply())
+    }
+}

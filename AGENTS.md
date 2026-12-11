@@ -2,7 +2,7 @@
 
 ## 项目概览
 
-- Fanito 是使用 SwiftUI 与 AppKit 开发的 macOS 菜单栏应用，入口位于 `Fanito/FanitoApp.swift`。
+- Fanito 是使用 SwiftUI 与 AppKit 开发的 macOS 菜单栏应用。程序入口是 `Fanito/FanitoMain.swift`：平时启动 `Fanito/FanitoApp.swift`，跑单元测试时只起空壳。
 - 工程文件为 `Fanito.xcodeproj`，应用 Target 与主 Scheme 均为 `Fanito`。
 - 当前 Swift 版本为 5.0，最低系统版本由工程中的 `MACOSX_DEPLOYMENT_TARGET` 定义。
 - Swift Package 依赖包括 Sparkle。
@@ -21,14 +21,16 @@
 
 ## 构建与验证
 
-- 当前工程没有测试 Target。代码修改后至少执行差异检查和 Debug 构建：
+- 单元测试在 `FanitoTests` Target，挂在 App 上跑；跑测试时 App 只起空壳，不建风扇控制器、不连控制服务。代码修改后至少执行差异检查、Debug 构建和单元测试：
 
 ```bash
 git diff --check
 xcodebuild -project Fanito.xcodeproj -scheme Fanito -configuration Debug -derivedDataPath "$PWD/DerivedData" build
+xcodebuild test -project Fanito.xcodeproj -scheme Fanito -destination 'platform=macOS' -derivedDataPath "$PWD/DerivedData"
 ```
 
-- 若后续加入测试 Target，应同时运行与改动相关的测试。
+- 控制器测试用 `FanitoTests/Support` 里的假服务和测试专用的偏好域，不得连真实控制服务、写用户的偏好或碰风扇。
+- 风扇控制的审查意见要先写成会失败的测试再修。
 - 构建失败时必须保留当前运行实例，并先报告或修复构建错误，不得启动失败或过期的产物。
 
 ## 运行最新版

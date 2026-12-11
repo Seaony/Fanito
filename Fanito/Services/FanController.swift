@@ -191,7 +191,7 @@ final class FanController: ObservableObject {
     /// 手动模式保持多久后自动交还 macOS；预设按温度曲线调速，不计时。
     @Published var automaticRestoreDuration: AutomaticRestoreDuration {
         didSet {
-            UserDefaults.standard.set(automaticRestoreDuration.rawValue, forKey: FanPreferenceKey.automaticRestoreDuration)
+            defaults.set(automaticRestoreDuration.rawValue, forKey: FanPreferenceKey.automaticRestoreDuration)
             if mode == .manual { scheduleHandBack() }
         }
     }
@@ -199,7 +199,7 @@ final class FanController: ObservableObject {
     @Published private(set) var handBackDeadline: Date?
     /// 启动 Fanito 时的行为。
     @Published var launchBehavior: FanLaunchBehavior {
-        didSet { UserDefaults.standard.set(launchBehavior.rawValue, forKey: FanPreferenceKey.launchBehavior) }
+        didSet { defaults.set(launchBehavior.rawValue, forKey: FanPreferenceKey.launchBehavior) }
     }
 
     /// 退出前交还 macOS，由 App 的 `applicationShouldTerminate` 调用。确认交还后 `completion(true)`；
@@ -301,7 +301,7 @@ final class FanController: ObservableObject {
         let name = CustomPresetRules.defaultName(takenNames: presets.map(\.title))
         let created = CustomCoolingPreset(name: name, curve: BuiltInCoolingPreset.balanced.factoryCurve)
         customPresets.append(created)
-        CustomCoolingPresetStore.save(customPresets)
+        CustomCoolingPresetStore.save(customPresets, defaults: defaults)
         return .custom(created.id)
     }
 
@@ -312,7 +312,7 @@ final class FanController: ObservableObject {
         // 针对这个预设的后台重试作废，免得删掉后又被它接管
         if lockoutResumable == .preset(id) { cancelLockoutRetry() }
         customPresets.removeAll { $0.id == uuid }
-        CustomCoolingPresetStore.save(customPresets)
+        CustomCoolingPresetStore.save(customPresets, defaults: defaults)
     }
 
     /// 重命名自定义预设。成功返回 nil，否则返回名字的问题（`message` 可直接显示）。
@@ -323,7 +323,7 @@ final class FanController: ObservableObject {
         let taken = presets.filter { $0.id != id }.map(\.title)
         if let problem = CustomPresetRules.problem(with: name, takenNames: taken) { return problem }
         customPresets[index].name = CustomPresetRules.normalized(name)
-        CustomCoolingPresetStore.save(customPresets)
+        CustomCoolingPresetStore.save(customPresets, defaults: defaults)
         return nil
     }
 
@@ -347,7 +347,7 @@ final class FanController: ObservableObject {
         case .custom(let uuid):
             guard let index = customPresets.firstIndex(where: { $0.id == uuid }) else { return }
             customPresets[index].curve = cleaned
-            CustomCoolingPresetStore.save(customPresets)
+            CustomCoolingPresetStore.save(customPresets, defaults: defaults)
         }
         // 正在运行的预设按新曲线直接取当前温度的值，不走日常调速的滞后和步长限制
         if mode == .preset(id) { appliedPercent = nil }
@@ -447,6 +447,8 @@ final class FanController: ObservableObject {
     // 后端运行状态
     private let helper: FanHelperControlling
     private let serviceManager: FanServiceControlling
+    /// 偏好存储；测试传入临时的，不碰用户真实的设置。
+    private let defaults: UserDefaults
     private var powerObserver: SystemPowerObserver?
     private var observers: [NSObjectProtocol] = []
     private var isPausedForSleep = false
@@ -527,11 +529,15 @@ final class FanController: ObservableObject {
     /// 用户刚关掉的提示；同一条不再弹出，换了原因或成功后清掉。
     private var dismissedError: String?
 
-    /// 参数只给测试用：传入假的服务客户端和注册管理，不连真实系统服务。
-    init(helper: FanHelperControlling? = nil, serviceManager: FanServiceControlling? = nil) {
+    /// 参数只给测试用：传入假的服务客户端、注册管理和临时偏好存储，不连真实系统服务、不碰用户的设置。
+    init(
+        helper: FanHelperControlling? = nil,
+        serviceManager: FanServiceControlling? = nil,
+        defaults: UserDefaults = .standard
+    ) {
         self.helper = helper ?? FanHelperClient()
         self.serviceManager = serviceManager ?? FanServiceManager()
-        let defaults = UserDefaults.standard
+        self.defaults = defaults
 
         var curves: [BuiltInCoolingPreset: FanCurveProfile] = [:]
         if let data = defaults.data(forKey: FanPreferenceKey.builtInCurves),
@@ -768,11 +774,11 @@ final class FanController: ObservableObject {
 
     private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    private var mayHoldFans: Bool { UserDefaults.standard.bool(forKey: Self.mayHoldFansKey) }
+    private var mayHoldFans: Bool { defaults.bool(forKey: Self.mayHoldFansKey) }
 
     private func setMayHoldFans(_ value: Bool) {
         guard mayHoldFans != value else { return }
-        UserDefaults.standard.set(value, forKey: Self.mayHoldFansKey)
+        defaults.set(value, forKey: Self.mayHoldFansKey)
     }
 
     /// 启动后台通道：服务连接、睡眠唤醒、终止、回到前台。
@@ -1205,7 +1211,7 @@ final class FanController: ObservableObject {
 
     /// 硬件确认生效后才记下「上次模式」，下次启动据此恢复。
     private func persistConfirmedMode() {
-        UserDefaults.standard.set(Self.persistedToken(for: mode), forKey: FanPreferenceKey.lastMode)
+        defaults.set(Self.persistedToken(for: mode), forKey: FanPreferenceKey.lastMode)
     }
 
     private func showError(_ message: String, kind: ErrorKind) {
@@ -1534,7 +1540,6 @@ final class FanController: ObservableObject {
     }
 
     private func persistManual() {
-        let defaults = UserDefaults.standard
         defaults.set(manualPercent, forKey: FanPreferenceKey.manualPercent)
         defaults.set(syncManualFans, forKey: FanPreferenceKey.syncManualFans)
         defaults.set(
@@ -1546,7 +1551,7 @@ final class FanController: ObservableObject {
     private func persistBuiltInCurves() {
         let payload = Dictionary(uniqueKeysWithValues: builtInCurves.map { ($0.key.rawValue, $0.value) })
         if let data = try? JSONEncoder().encode(payload) {
-            UserDefaults.standard.set(data, forKey: FanPreferenceKey.builtInCurves)
+            defaults.set(data, forKey: FanPreferenceKey.builtInCurves)
         }
     }
 

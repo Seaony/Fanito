@@ -8,7 +8,7 @@
 import AppKit
 import SwiftUI
 
-@main
+/// 入口在 `FanitoMain`：跑单元测试时不启动这个 App。
 struct FanitoApp: App {
     @NSApplicationDelegateAdaptor(FanitoAppDelegate.self) private var appDelegate
     @Environment(\.openSettings) private var openSettings
