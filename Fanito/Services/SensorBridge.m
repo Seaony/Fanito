@@ -64,7 +64,16 @@ static FanitoIOReportFunctions FanitoLoadIOReport(void) {
     return functions;
 }
 
-NSDictionary<NSString *, NSNumber *> *FanitoAppleSiliconTemperatureSensors(void) {
+static BOOL FanitoHasAnyPrefix(NSString *name, NSArray<NSString *> *prefixes) {
+    for (NSString *prefix in prefixes) {
+        if ([name hasPrefix:prefix]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+NSDictionary<NSString *, NSNumber *> *FanitoAppleSiliconTemperatureSensors(NSArray<NSString *> *namePrefixes) {
     static IOHIDEventSystemClientRef client = NULL;
     static CFArrayRef services = NULL;
     static NSArray *names = nil;
@@ -103,7 +112,7 @@ NSDictionary<NSString *, NSNumber *> *FanitoAppleSiliconTemperatureSensors(void)
     NSMutableDictionary<NSString *, NSNumber *> *result = [NSMutableDictionary dictionary];
     for (CFIndex index = 0; index < CFArrayGetCount(services); index++) {
         id name = names[(NSUInteger)index];
-        if (![name isKindOfClass:NSString.class]) {
+        if (![name isKindOfClass:NSString.class] || !FanitoHasAnyPrefix(name, namePrefixes)) {
             continue;
         }
 

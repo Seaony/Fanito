@@ -256,6 +256,7 @@ struct PowerUsage: Sendable {
     var adapterInputWatts: Double?
     var cpuTemperatureCelsius: Double?
     var gpuTemperatureCelsius: Double?
+    /// 只含算 CPU、GPU 温度用到的传感器，不是机器上的全部传感器
     var temperatureSensors: [TemperatureSensor]
     var fans: [FanUsage]
     /// SMC 报告的风扇数（FNum）；某只风扇转速没读到时 `fans` 会比它少。

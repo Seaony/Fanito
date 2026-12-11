@@ -4,8 +4,9 @@ import SwiftUI
 struct MenuBarStatusLabel: View {
     /// 只读数据，不订阅：面板关着时它不通知界面
     let monitor: SystemMonitor
-    /// 每次采样都刷新
-    @ObservedObject var feed: SystemSampleFeed
+    /// 每次采样都通知，但标签不订阅：标签每刷新一次，系统都要把各屏幕上的菜单栏副本重画一遍。
+    /// 所以采样后只有画的内容变了才刷新标签，只是风扇转速变了就直接更新动画图层
+    let feed: SystemSampleFeed
     @AppStorage(PreferenceKey.menuBarValue) private var shownValue = MenuBarValue.fanSpeed.rawValue
     @AppStorage(PreferenceKey.menuBarStyle) private var style = MenuBarDisplayStyle.iconValue.rawValue
     @AppStorage(PreferenceKey.menuBarFanValue) private var fanValue = MenuBarFanValue.fastest.rawValue
@@ -13,34 +14,55 @@ struct MenuBarStatusLabel: View {
 
     @ObservedObject private var playback = MenuBarMotionPlayback.shared
     @State private var overlays = MenuBarStatusOverlays()
+    /// 采样后画的内容变了就加一；body 读它，标签才跟着刷新
+    @State private var redraws = 0
 
     var body: some View {
-        let item = MenuBarStrip.Item(
+        let _ = redraws
+        let item = currentItem()
+        let renderer = MenuBarGraphRenderer(item: item)
+        renderer.label(includesFanIcon: false)
+            .onAppear { updateOverlays() }
+            .onChange(of: item) { updateOverlays() }
+            .onChange(of: playback.isPaused) { updateOverlays() }
+            .onReceive(feed.$snapshot) { _ in
+                // renderer 是标签现在画着的；画的内容没变就只更新风扇图层
+                let next = MenuBarGraphRenderer(item: currentItem())
+                if next.drawing != renderer.drawing {
+                    redraws &+= 1
+                } else {
+                    overlays.update(next, isPaused: playback.isPaused)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+                updateOverlays()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { notification in
+                if overlays.ownsButton(in: notification.object as? NSWindow) {
+                    updateOverlays()
+                }
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)) { _ in
+                updateOverlays()
+            }
+            .onDisappear { overlays.removeAll() }
+            .fanitoAnimation(value: shownValue)
+            .fanitoAnimation(value: style)
+    }
+
+    private func currentItem() -> MenuBarStrip.Item {
+        MenuBarStrip.Item(
             MenuBarValue(rawValue: shownValue) ?? .fanSpeed,
             style: MenuBarDisplayStyle(rawValue: style) ?? .iconValue,
             fanValue: MenuBarFanValue(rawValue: fanValue) ?? .fastest,
             monitor: monitor,
             language: AppLanguage(rawValue: appLanguage) ?? .english
         )
-        let renderer = MenuBarGraphRenderer(item: item)
-        renderer.label(includesFanIcon: false)
-            .onAppear { overlays.update(renderer, isPaused: playback.isPaused) }
-            .onChange(of: item) { overlays.update(renderer, isPaused: playback.isPaused) }
-            .onChange(of: playback.isPaused) { overlays.update(renderer, isPaused: playback.isPaused) }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
-                overlays.update(renderer, isPaused: playback.isPaused)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { notification in
-                if overlays.ownsButton(in: notification.object as? NSWindow) {
-                    overlays.update(renderer, isPaused: playback.isPaused)
-                }
-            }
-            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)) { _ in
-                overlays.update(renderer, isPaused: playback.isPaused)
-            }
-            .onDisappear { overlays.removeAll() }
-            .fanitoAnimation(value: shownValue)
-            .fanitoAnimation(value: style)
+    }
+
+    /// 标签不一定每次采样都刷新，风扇图层按最新的转速更新
+    private func updateOverlays() {
+        overlays.update(MenuBarGraphRenderer(item: currentItem()), isPaused: playback.isPaused)
     }
 }
 
@@ -111,6 +133,8 @@ struct MenuBarStrip: View {
 
 private struct MenuBarGraphRenderer {
     private static let graphSize = NSSize(width: 22, height: 12)
+    /// 小图表只画最近这么多个点
+    private static let graphPointCount = 18
     private static let graphTextSpacing: CGFloat = 4
     private static let valueAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
@@ -136,6 +160,21 @@ private struct MenuBarGraphRenderer {
         accessibilityLabel = "\(item.name) \(item.value)"
         let width = graphicWidth + (graphicWidth > 0 ? Self.graphTextSpacing : 0) + textSize.width
         size = NSSize(width: max(1, ceil(width)), height: 16)
+    }
+
+    /// 决定标签图片长什么样的全部数据；图表只算画出来的那几个点，风扇转速只影响动画图层，都不多算
+    struct Drawing: Equatable {
+        let text: String
+        let graph: [Double]?
+        let showsIcon: Bool
+        let hasFanPlacement: Bool
+    }
+
+    var drawing: Drawing {
+        Drawing(
+            text: text, graph: graph.map { Array($0.suffix(Self.graphPointCount)) },
+            showsIcon: showsIcon, hasFanPlacement: fanPlacement != nil
+        )
     }
 
     /// `includesFanIcon` 为 false 时风扇图标留空，由动画图层在原位置绘制
@@ -165,7 +204,7 @@ private struct MenuBarGraphRenderer {
     }
 
     private static func drawGraph(_ source: [Double], in bounds: NSRect) {
-        let values = Array(source.suffix(18))
+        let values = Array(source.suffix(graphPointCount))
         guard !values.isEmpty else { return }
         let minimum = values.min() ?? 0
         let maximum = values.max() ?? minimum

@@ -719,13 +719,17 @@ actor SystemSampler {
         )
     }
 
+    /// 芯片温度只取这几类传感器；其余传感器的读数没有地方用，不读
+    private nonisolated static let cpuSensorPrefixes = ["pACC MTR Temp", "eACC MTR Temp"]
+    private nonisolated static let gpuSensorPrefixes = ["GPU MTR Temp"]
+
     private func sampleThermals() -> (
         cpu: Double?,
         gpu: Double?,
         sensors: [TemperatureSensor],
         fans: [FanUsage]
     ) {
-        let raw = FanitoAppleSiliconTemperatureSensors() ?? [:]
+        let raw = FanitoAppleSiliconTemperatureSensors(Self.cpuSensorPrefixes + Self.gpuSensorPrefixes) ?? [:]
         var sensors = raw.compactMap { name, number -> TemperatureSensor? in
             let value = number.doubleValue
             guard value >= 0, value <= 110 else { return nil }
@@ -734,11 +738,11 @@ actor SystemSampler {
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
         var cpuValues = sensors
-            .filter { $0.name.hasPrefix("pACC MTR Temp") || $0.name.hasPrefix("eACC MTR Temp") }
+            .filter { sensor in Self.cpuSensorPrefixes.contains { sensor.name.hasPrefix($0) } }
             .map(\.valueCelsius)
             .filter { $0 >= 10 }
         var gpuValues = sensors
-            .filter { $0.name.hasPrefix("GPU MTR Temp") }
+            .filter { sensor in Self.gpuSensorPrefixes.contains { sensor.name.hasPrefix($0) } }
             .map(\.valueCelsius)
             .filter { $0 >= 10 }
 
