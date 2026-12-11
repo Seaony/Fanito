@@ -75,6 +75,9 @@ actor SystemSampler {
         wifi: nil
     )
     private var cachedPower = PowerUsage()
+    /// 最近一次读到的 FNum、Ftst。
+    private var reportedFanCount = 0
+    private var fanForceTestSet: Bool?
     private var lastPeripheralSample: Date?
     private var lastDriveHealthSample: Date?
     private var lastLiveThermalSample: Date?
@@ -134,6 +137,8 @@ actor SystemSampler {
             }
             lastDriveHealthSample = now
         }
+        cachedPower.reportedFanCount = reportedFanCount
+        cachedPower.fanForceTestSet = fanForceTestSet
 
         return SystemSnapshot(
             date: now,
@@ -780,6 +785,8 @@ actor SystemSampler {
     /// 风扇转速、范围、目标和模式：只读几个 SMC 键，很便宜，所以每个采样周期都读。
     private func sampleFans() -> [FanUsage] {
         let fanCount = min(8, max(0, Int(smcReader.value(for: "FNum") ?? 0)))
+        reportedFanCount = fanCount
+        fanForceTestSet = smcReader.value(for: "Ftst").map { $0 != 0 }
         return (0 ..< fanCount).compactMap { index -> FanUsage? in
             guard let speed = smcReader.value(for: "F\(index)Ac"), speed >= 0 else { return nil }
             let name: String
@@ -797,7 +804,8 @@ actor SystemSampler {
                 minimumRPM: smcReader.value(for: "F\(index)Mn"),
                 maximumRPM: smcReader.value(for: "F\(index)Mx"),
                 targetRPM: smcReader.value(for: "F\(index)Tg"),
-                isManual: modeValue.map { $0 == 1 }
+                // 和控制服务的判断一致：只有 0（自动）和 3（macOS 接管中）算在 macOS 手里，1、2 都是手动 / 强制
+                isManual: modeValue.map { $0 != 0 && $0 != 3 }
             )
         }
     }

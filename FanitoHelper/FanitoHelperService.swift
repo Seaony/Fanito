@@ -10,9 +10,9 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
     private let hardwareQueue = DispatchQueue(label: "\(FanitoService.helperBundleID).hardware")
     private let makeDriver: () throws -> FanHardwareDriver
     private var driver: FanHardwareDriver?
-    /// 睡眠前置位，正在进行的 Ftst 解锁轮询看到后立刻放弃，交还才能赶在睡眠期限内执行。
+    /// 睡眠前、或有交还请求在排队时置位，正在进行的 Ftst 解锁轮询看到后立刻放弃，交还不用干等。
     private let unlockAbort = UnlockAbort()
-    /// 实际下发过控制写入的连接。只有这些连接断开才交还；
+    /// 实际下发过控制写入、或请求交还没成功的连接。只有这些连接断开才交还；
     /// 别的只读连接（比如另一个实例）断开不该动风扇，也不该因为它们还连着就不交还。
     private var controllingConnections: Set<ObjectIdentifier> = []
     /// 从真正的系统睡眠（`CPU` 能力位清掉）到唤醒之间为 true。
@@ -148,7 +148,12 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
     func restoreAutomatic(
         reply: @escaping @Sendable (Bool, String?) -> Void
     ) {
-        performWrite("restoreAutomatic", takesControl: false, caller: nil, reply: reply) { driver in
+        let caller = NSXPCConnection.current().map(ObjectIdentifier.init)
+        // 交还可能排在一次长解锁后面（比如刚选预设就退出）：让解锁马上放弃并回滚，交还不用干等它解完
+        let abort = unlockAbort
+        abort.beginHandBack()
+        performWrite("restoreAutomatic", takesControl: false, caller: caller, onStart: { abort.endHandBack() },
+                     reply: reply) { driver in
             try driver.restoreAutomatic()
         }
     }
@@ -159,10 +164,12 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
         _ operation: StaticString,
         takesControl: Bool,
         caller: ObjectIdentifier?,
+        onStart: (@Sendable () -> Void)? = nil,
         reply: @escaping @Sendable (Bool, String?) -> Void,
         _ body: @escaping @Sendable (FanHardwareDriver) throws -> Void
     ) {
         hardwareQueue.async {
+            onStart?()
             let start = Date()
             // 交还永远允许；接管要等 Mac 醒着。
             if self.isSystemSleeping, takesControl {
@@ -187,6 +194,11 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
                 Self.log.notice("\(operation, privacy: .public) succeeded in \(elapsed, format: .fixed(precision: 2))s")
                 reply(true, nil)
             } catch {
+                if !takesControl {
+                    // 交还没成功，风扇可能还在手动：这个连接断开时（比如 App 退出）再交还一次，睡眠前也要交还
+                    self.needsAutomaticRestore = true
+                    self.controllingConnections.insert(caller ?? ObjectIdentifier(self))
+                }
                 let elapsed = Date().timeIntervalSince(start)
                 Self.log.error("\(operation, privacy: .public) failed after \(elapsed, format: .fixed(precision: 2))s: \(error.localizedDescription, privacy: .public)")
                 reply(false, Self.failureReply(error, durationMS: Int(elapsed * 1000)))

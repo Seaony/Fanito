@@ -89,6 +89,15 @@ nonisolated struct HelperClientError: LocalizedError, Sendable {
             return FanitoLocalization.format(
                 "The Mac is going to sleep, so macOS has the fans (%@)", failure.code.rawValue
             )
+        case .handBackRefused:
+            guard let fan = failure.fanIndex else {
+                return FanitoLocalization.format(
+                    "The fan controller didn't let macOS take the fans back (%@)", failure.smcKey ?? failure.code.rawValue
+                )
+            }
+            return FanitoLocalization.format(
+                "Fan %d stayed in manual mode after being handed back to macOS (%@)", fan + 1, failure.code.rawValue
+            )
         }
     }
 }

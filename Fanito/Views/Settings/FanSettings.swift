@@ -18,8 +18,14 @@ struct FanSettings: View {
     var body: some View {
         let actions = FanPresetActions(rename: beginRename, delete: { deleting = $0 })
         FanitoSettingsForm {
-            // 控制服务固定在页首，安装、卸载、下发的报错都只在这里显示
-            if fanController.serviceState == .ready { FanServiceSettingsSection() } else { FanServiceNotice() }
+            // 控制服务没装好时固定在页首；装好后不占位，只在下发出错时显示报错
+            if fanController.serviceState != .ready {
+                FanServiceNotice()
+            } else if let error = fanController.lastError {
+                FanitoFormSection(title: FanitoLocalization.string("Control service")) {
+                    FanControlErrorRow(message: error)
+                }
+            }
             FanPresetSection(editingID: Binding(get: { resolvedID }, set: { editingID = $0 }), actions: actions)
             FanCurveSection(presetID: resolvedID, actions: actions)
 

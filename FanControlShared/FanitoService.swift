@@ -14,12 +14,17 @@ nonisolated enum FanControlTiming {
     static let manualModeUnlockDeadline: TimeInterval = 30
     /// 每个风扇解锁前后的 SMC 读写余量。
     static let perFanIOAllowance: TimeInterval = 1
+    /// 交还后等模式键读回「已退出手动」的最长时间。SMC 切换是异步的：
+    /// 写 0 后立即读回仍是 1，实测约 0.5 秒变成 0、约 2 秒后变成 3（macOS 接管）。
+    static let handBackConfirmDeadline: TimeInterval = 3
+    /// 一次交还的最坏耗时：等模式键一轮、再写一次 0 再等一轮、等 Ftst 读回 0 一轮，加上读写余量。
+    static let handBackWorstCase: TimeInterval = handBackConfirmDeadline * 3 + manualModeUnlockSettle + perFanIOAllowance
 
-    /// 风扇是依次解锁的，所以每个风扇都可能用满一次解锁时间。
+    /// 风扇是依次解锁的，所以每个风扇都可能用满一次解锁时间；解锁失败后服务还要整机回滚交还一次才回复。
     static func writeReplyTimeout(fanCount: Int, base: TimeInterval) -> TimeInterval {
         let fans = min(max(fanCount, 1), maximumFanCount)
         let perFan = manualModeUnlockSettle + manualModeUnlockDeadline + perFanIOAllowance
-        return base + Double(fans) * perFan
+        return base + Double(fans) * perFan + handBackWorstCase
     }
 }
 

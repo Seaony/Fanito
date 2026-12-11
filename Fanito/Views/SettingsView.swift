@@ -17,13 +17,14 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         return FanitoLocalization.string(key)
     }
 
-    var symbol: String {
+    /// 风扇用资源里的实心四叶风扇（和菜单栏同一个形状），其余用系统符号
+    var icon: Image {
         switch self {
-        case .fans: "fan"
-        case .display: "macwindow"
-        case .alerts: "bell"
-        case .general: "gearshape"
-        case .about: "info.circle"
+        case .fans: Image("FanBlades")
+        case .display: Image(systemName: "macwindow")
+        case .alerts: Image(systemName: "bell")
+        case .general: Image(systemName: "gearshape")
+        case .about: Image(systemName: "info.circle")
         }
     }
 }
@@ -46,7 +47,7 @@ struct SettingsView: View {
                         }
                     }
                 }
-                .tabItem { Label(item.title, systemImage: item.symbol) }
+                .tabItem { Label { Text(item.title) } icon: { item.icon } }
                 .tag(item)
             }
         }

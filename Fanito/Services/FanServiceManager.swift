@@ -15,7 +15,6 @@ enum FanServiceRegistration: Equatable {
 protocol FanServiceControlling: AnyObject {
     @discardableResult func refresh() -> FanServiceRegistration
     func register() throws
-    func unregister() async throws
     func openSettings()
     func needsReRegistration(runningBuild: String?) -> Bool
     func markCurrentBundleRegistered()

@@ -132,7 +132,8 @@ struct FanCurveProfile: Codable, Equatable, Sendable {
         if let following = points.dropFirst(index + 1).first {
             guard following.celsius - current.celsius > 1 else { return nil }
             celsius = ((current.celsius + following.celsius) / 2).rounded()
-            percent = (current.percent + following.percent) / 2
+            // 取整：拖点和输入框都是整数百分比，免得显示 8% 实际按 7.5% 跑
+            percent = ((current.percent + following.percent) / 2).rounded()
         } else {
             guard current.celsius < Self.maximumCelsius else { return nil }
             celsius = min(current.celsius + 5, Self.maximumCelsius)

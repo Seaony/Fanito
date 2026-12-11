@@ -4,6 +4,7 @@ import SwiftUI
 struct FanControlSection: View {
     @EnvironmentObject private var fanController: FanController
     @EnvironmentObject private var monitor: SystemMonitor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 「以后再说」的选择，换模式时会重新提示
     /// 选中段在各模式之间滑动
     @Namespace private var modeSelection
@@ -38,7 +39,7 @@ struct FanControlSection: View {
                     .transition(FanitoMotion.disclosureTransition)
                 }
                 if let message = fanController.lastError {
-                    FanErrorCard(message: message) { fanController.clearError() }
+                    FanErrorCard(message: message) { fanController.dismissError() }
                         .padding(.top, 10)
                         .transition(FanitoMotion.disclosureTransition)
                 }
@@ -88,11 +89,12 @@ struct FanControlSection: View {
 
     // MARK: 模式胶囊
 
-    /// 只有文字；放不下时全部统一换小一号，各段始终同一字号、不缩放
+    /// 只有文字；放不下时全部统一换小一号，各段始终同一字号、不缩放；小一号还放不下就左右滚动
     private var modePicker: some View {
         ViewThatFits(in: .horizontal) {
             modeRow(variant: 0, fontSize: 11.5, padding: 8)
             modeRow(variant: 1, fontSize: 10.5, padding: 5)
+            scrollingModeRow
         }
         .padding(3)
         // 圆角矩形，不用胶囊；选中段圆角 = 底槽圆角 9 - 内边距 3
@@ -101,21 +103,47 @@ struct FanControlSection: View {
         .accessibilityLabel(FanitoLocalization.string("Fan mode"))
     }
 
+    /// 按自然宽度排开、左右滚动；打开面板和换模式时把选中段滚到中间
+    private var scrollingModeRow: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                modeRow(variant: 2, fontSize: 10.5, padding: 5)
+            }
+            .scrollIndicators(.hidden)
+            .frame(height: 22)
+            .onAppear { proxy.scrollTo(selectedModeKey, anchor: .center) }
+            .onChange(of: selectedModeKey) { _, key in
+                // 减少动态效果时直接定位，不播滚动动画
+                withAnimation(reduceMotion ? nil : FanitoMotion.standard) { proxy.scrollTo(key, anchor: .center) }
+            }
+        }
+    }
+
+    /// 当前模式对应的段，滚动定位用
+    private var selectedModeKey: String {
+        switch fanController.mode {
+        case .automatic: "automatic"
+        case .preset(let id): id.token
+        case .manual: "manual"
+        }
+    }
+
     /// variant 区分 ViewThatFits 的几种排法，各自用一组滑动选中段
     private func modeRow(variant: Int, fontSize: CGFloat, padding: CGFloat) -> some View {
-        let chip = { (title: String, selected: Bool, action: @escaping () -> Void) in
+        let chip = { (key: String, title: String, selected: Bool, action: @escaping () -> Void) in
             modeChip(title: title, selected: selected, variant: variant, fontSize: fontSize, padding: padding, action: action)
+                .id(key)
         }
         return FanModeRowLayout {
-            chip(FanitoLocalization.string("Auto"), fanController.mode == .automatic) {
+            chip("automatic", FanitoLocalization.string("Auto"), fanController.mode == .automatic) {
                 fanController.selectAutomatic()
             }
-            ForEach(fanController.pinnedPresets) { preset in
-                chip(preset.title, fanController.mode == .preset(preset.id)) {
+            ForEach(fanController.presets) { preset in
+                chip(preset.id.token, preset.title, fanController.mode == .preset(preset.id)) {
                     fanController.selectPreset(preset.id)
                 }
             }
-            chip(FanitoLocalization.string("Manual"), fanController.mode == .manual) {
+            chip("manual", FanitoLocalization.string("Manual"), fanController.mode == .manual) {
                 fanController.selectManual()
             }
         }
@@ -161,13 +189,13 @@ struct FanControlSection: View {
     private var infoRow: some View {
         switch fanController.mode {
         case .automatic:
-            if !fanController.isControlling {
+            if fanController.isApplying {
+                // 交还还在进行（包括首次接管途中就点了自动），右侧转圈写「正在交还」，不先说 macOS 在调节
+                infoLine { EmptyView() }
+            } else if !fanController.isControlling {
                 infoLine {
                     Text(FanitoLocalization.string("macOS adjusts on its own; fans may stop when it is cool"))
                 }
-            } else if fanController.isApplying {
-                // 交还还在进行，右侧转圈写「正在交还」
-                infoLine { EmptyView() }
             } else {
                 // 交还没被硬件确认，风扇仍在 Fanito 手里，原因看下面的出错提示
                 infoLine {
@@ -176,7 +204,12 @@ struct FanControlSection: View {
             }
         case .preset(let id):
             infoLine {
-                presetSummary(id)
+                if isPresetInEffect || fanController.isApplying {
+                    presetSummary(id)
+                } else {
+                    // 还没写进硬件（服务等批准、写入失败在重试）：不说正在按温度调节，也不断言风扇归谁，原因看下面的提示
+                    Text(FanitoLocalization.string("Not applied yet"))
+                }
             }
         case .manual:
             if fanController.isApplying {
@@ -198,7 +231,7 @@ struct FanControlSection: View {
                     ))
                 }
                 .fixedSize()
-            } else if case .preset = fanController.mode, let targets = targetsText {
+            } else if isPresetInEffect, let targets = targetsText {
                 Text(targets)
                     .monospacedDigit()
                     .lineLimit(1)
@@ -209,6 +242,12 @@ struct FanControlSection: View {
         .foregroundStyle(FanitoPalette.foregroundSecondary)
         .padding(.horizontal, 4)
         .padding(.top, 8)
+    }
+
+    /// 选中的预设已经由硬件确认生效。
+    private var isPresetInEffect: Bool {
+        if case .preset = fanController.mode { return fanController.activeMode == fanController.mode }
+        return false
     }
 
     private func presetSummary(_ id: CoolingPresetID) -> Text {

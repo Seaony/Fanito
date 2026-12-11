@@ -258,6 +258,10 @@ struct PowerUsage: Sendable {
     var gpuTemperatureCelsius: Double?
     var temperatureSensors: [TemperatureSensor]
     var fans: [FanUsage]
+    /// SMC 报告的风扇数（FNum）；某只风扇转速没读到时 `fans` 会比它少。
+    var reportedFanCount = 0
+    /// Ftst（Apple 芯片上放开风扇手动控制的开关）是否置位；读不到（或这台 Mac 没有）时为 nil。
+    var fanForceTestSet: Bool?
     var cpuPowerWatts: Double?
     var gpuPowerWatts: Double?
     var neuralEnginePowerWatts: Double?

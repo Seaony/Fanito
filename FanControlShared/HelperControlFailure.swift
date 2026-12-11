@@ -14,6 +14,8 @@ nonisolated struct HelperControlFailure: Codable, Equatable, Sendable {
         case invalidRequest = "INVALID_REQUEST"
         /// Mac 正在进入睡眠，风扇已交还 macOS；醒来前不接受写入。
         case systemSleeping = "SYSTEM_SLEEPING"
+        /// 交还后读回仍在手动。
+        case handBackRefused = "HAND_BACK_REFUSED"
     }
 
     static let marker = "fanito-failure-v1:"

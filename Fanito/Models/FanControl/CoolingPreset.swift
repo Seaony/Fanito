@@ -16,15 +16,6 @@ enum BuiltInCoolingPreset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// SF Symbol 名称。
-    var systemImage: String {
-        switch self {
-        case .quiet: "moon"
-        case .balanced: "scalemass"
-        case .strong: "snowflake"
-        }
-    }
-
     /// 出厂曲线（可编辑，改动按预设单独保存）。
     /// 控制点的 ID 按「预设 + 序号」确定，每次读到的都一样，
     /// 图表选中的点和提交编辑时的点才对得上。
@@ -92,61 +83,21 @@ enum CoolingPresetID: Hashable, Identifiable, Sendable {
     var isBuiltIn: Bool { builtInPreset != nil }
 }
 
-/// 自定义预设可选的图标，限定在 macOS 15 上都存在的 SF Symbol。
-enum CustomPresetSymbol: String, Codable, CaseIterable, Identifiable, Sendable {
-    case star
-    case moon
-    case leaf
-    case headphones
-    case gamecontroller
-    case film
-    case hammer
-    case cpu
-    case flame
-    case snow
-    case desktopcomputer
-    case briefcase
-
-    static let defaultSymbol = CustomPresetSymbol.star
-
-    var id: String { rawValue }
-
-    var systemImage: String {
-        switch self {
-        case .star: "star.fill"
-        case .moon: "moon.fill"
-        case .leaf: "leaf.fill"
-        case .headphones: "headphones"
-        case .gamecontroller: "gamecontroller.fill"
-        case .film: "film.fill"
-        case .hammer: "hammer.fill"
-        case .cpu: "cpu"
-        case .flame: "flame.fill"
-        case .snow: "snow"
-        case .desktopcomputer: "desktopcomputer"
-        case .briefcase: "briefcase.fill"
-        }
-    }
-}
-
-/// 用户自己建的预设：名字、图标和独立的曲线。
+/// 用户自己建的预设：名字和独立的曲线。
 struct CustomCoolingPreset: Codable, Equatable, Identifiable, Sendable {
     var id: UUID
     var name: String
-    var symbol: CustomPresetSymbol
     var curve: FanCurveProfile
     var createdAt: Date
 
     init(
         id: UUID = UUID(),
         name: String,
-        symbol: CustomPresetSymbol,
         curve: FanCurveProfile,
         createdAt: Date = Date()
     ) {
         self.id = id
         self.name = name
-        self.symbol = symbol
         self.curve = curve.sanitized()
         self.createdAt = createdAt
     }
@@ -156,19 +107,16 @@ struct CustomCoolingPreset: Codable, Equatable, Identifiable, Sendable {
 struct FanPreset: Identifiable, Equatable {
     let id: CoolingPresetID
     let title: String
-    /// SF Symbol 名称。
-    let systemImage: String
     let curve: FanCurveProfile
     var isBuiltIn: Bool { id.isBuiltIn }
-    /// 是否放在面板里。
-    let isPinned: Bool
     /// 是否正在运行（当前模式就是它）。
     let isRunning: Bool
 }
 
 /// 自定义预设的数量与命名规则。
 enum CustomPresetRules {
-    static let maximumCount = 6
+    /// 只能新建 1 个，面板一排放得下；1.2.0 时建的多个照样保留
+    static let maximumCount = 1
     static let maximumNameLength = 16
 
     enum NameProblem: Equatable {
@@ -252,7 +200,7 @@ enum CustomCoolingPresetStore {
             cleaned.curve = preset.curve.sanitized()
             result.append(cleaned)
         }
-        return Array(result.prefix(CustomPresetRules.maximumCount))
+        return result
     }
 
     static func save(_ presets: [CustomCoolingPreset], defaults: UserDefaults = .standard) {

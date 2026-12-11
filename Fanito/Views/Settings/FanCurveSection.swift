@@ -19,7 +19,7 @@ struct FanSectionHeader<Trailing: View>: View {
     }
 }
 
-/// 预设编辑卡：标题行、读数、曲线图、控制点编辑行、温度来源和「放在面板里」，卡片下面是操作说明。
+/// 预设编辑卡：读数和恢复默认、曲线图、控制点编辑行和温度来源，卡片下面是操作说明。
 struct FanCurveSection: View {
     let presetID: CoolingPresetID
     let actions: FanPresetActions
@@ -37,9 +37,6 @@ struct FanCurveSection: View {
         guard !points.isEmpty else { return nil }
         return points.firstIndex { $0.id == selectedPointID } ?? 0
     }
-
-    private var isPinned: Bool { preset?.isPinned ?? false }
-    private var pinnedIsFull: Bool { fanController.pinnedPresets.count >= FanController.maximumPinnedCount }
 
     /// 温度提醒只比较 CPU 温度，且要开着通知横幅才会发，满足才画提醒区
     private var alertCelsius: Double? {
@@ -60,7 +57,6 @@ struct FanCurveSection: View {
             }
             inspector
             FanitoSideRow(FanitoLocalization.string("Temperature source")) { sourcePicker }
-            pinToggle
         } footer: {
             Text(
                 FanitoLocalization.string(
@@ -73,29 +69,19 @@ struct FanCurveSection: View {
 
     // MARK: - 标题行
 
+    /// 读数放在标题位置，右边是恢复默认；没有读数时也留着高度，避免版面跳动
     private var header: some View {
-        HStack(spacing: FanitoSettingsSpace.sm) {
-            if let preset {
-                Image(systemName: preset.systemImage)
-                    .font(.system(size: 14))
-                    .accessibilityHidden(true)
-                Text(preset.title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1)
-                if preset.isRunning {
-                    HStack(spacing: 5) {
-                        Circle().fill(FanitoSettingsTheme.accent).frame(width: 6, height: 6)
-                        Text(FanitoLocalization.string("Running"))
-                    }
-                    .font(.system(size: 12))
-                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
-                    .padding(.leading, 2)
+        let reading = liveReading.text
+        return HStack(spacing: FanitoSettingsSpace.sm) {
+            HStack(spacing: 6) {
+                if reading != nil {
+                    Circle().fill(FanitoSettingsTheme.accent).frame(width: 6, height: 6)
                 }
-                Text(FanPresetMarks.summary(preset))
-                    .font(.system(size: 12).monospacedDigit())
+                Text(reading ?? " ")
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(FanitoSettingsTheme.secondaryText)
                     .lineLimit(1)
-                    .padding(.leading, 2)
+                    .minimumScaleFactor(0.8)
             }
             Spacer(minLength: FanitoSettingsSpace.sm)
             Button(FanitoLocalization.string("Reset to Default")) {
@@ -126,31 +112,6 @@ struct FanCurveSection: View {
         .accessibilityLabel(FanitoLocalization.string("More"))
     }
 
-    private var pinToggle: some View {
-        Toggle(
-            isOn: Binding(
-                get: { isPinned },
-                set: { fanController.setPinned(presetID, $0) }
-            )
-        ) {
-            FanitoSettingsRowLabel(
-                title: FanitoLocalization.string("Show in panel"),
-                detail: FanitoLocalization.format(
-                    "The panel holds up to %d presets, placed between Auto and Manual.",
-                    FanController.maximumPinnedCount
-                )
-            )
-        }
-        .disabled(!isPinned && pinnedIsFull)
-        .help(
-            !isPinned && pinnedIsFull
-                ? FanitoLocalization.format(
-                    "The panel holds at most %d presets. Remove one first.", FanController.maximumPinnedCount
-                )
-                : ""
-        )
-    }
-
     private var sourcePicker: some View {
         FanitoMenuPicker(
             title: FanitoLocalization.string("Temperature source"),
@@ -178,8 +139,8 @@ struct FanCurveSection: View {
 
     // MARK: - 曲线图
 
-    private var chart: some View {
-        // 运行中的预设显示控制器实际下发的值，其余显示按曲线推算的预估
+    /// 「现在」点和读数文字：运行中的预设显示控制器实际下发的值，其余显示按曲线推算的预估
+    private var liveReading: (now: (celsius: Double, percent: Double)?, text: String?) {
         let running = preset?.isRunning ?? false
         let now: (celsius: Double, percent: Double)? = running
             ? zip2(fanController.controlTemperature, fanController.curveOutputPercent)
@@ -187,38 +148,27 @@ struct FanCurveSection: View {
         let target: String? = running
             ? Self.rpmText(fanController.targetRPMs)
             : now.flatMap { FanCurveEditing.rpmText(forPercent: $0.percent, fans: fanController.fans) }
-        let reading: String? = now.map { now in
+        let text: String? = now.map { now in
             // 温度向下取整，和提醒页的「现在」一致：79.8° 还没到 80° 的阈值
             let base = FanitoLocalization.format("Now %d° → %d%%", Int(now.celsius.rounded(.down)), Int(now.percent.rounded()))
                 + (target.map { " · " + FanitoLocalization.format("Target %@", $0) } ?? "")
             return running ? base : FanitoLocalization.format("Estimated · %@", base)
         }
-        return VStack(alignment: .leading, spacing: 2) {
-            // 读数单独一行放在图上方，没有读数时也留着高度，避免版面跳动
-            HStack(spacing: 6) {
-                if reading != nil {
-                    Circle().fill(FanitoSettingsTheme.accent).frame(width: 6, height: 6)
-                }
-                Text(reading ?? " ")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(FanitoSettingsTheme.secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .padding(.leading, 34)
-            .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
-            FanCurveCanvas(
+        return (now, text)
+    }
+
+    private var chart: some View {
+        FanCurveCanvas(
             curve: curve,
             selectedPointID: Binding(
                 get: { selectedIndex.map { points[$0].id } },
                 set: { selectedPointID = $0 }
             ),
-            current: now.map { ($0.celsius, $0.percent) },
+            current: liveReading.now.map { ($0.celsius, $0.percent) },
             alertCelsius: alertCelsius,
             onChange: commit
-            )
-            .frame(height: 214)
-        }
+        )
+        .frame(height: 214)
     }
 
     private func zip2(_ celsius: Double?, _ percent: Double?) -> (celsius: Double, percent: Double)? {
@@ -249,24 +199,28 @@ struct FanCurveSection: View {
                     .foregroundStyle(FanitoSettingsTheme.primaryText)
                     .lineLimit(1)
                     .fixedSize()
-                stepper(
-                    FanitoLocalization.string("Temp"),
+                // 换点、换预设时重建输入框（新建的预设和均衡共用点 ID，所以带上预设）：
+                // 没提交的输入在旧输入框消失时提交给原来的点，不会写到别的点或别的预设上
+                FanPointValueField(
+                    title: FanitoLocalization.string("Temp"),
                     value: Binding(
                         get: { Int(point.celsius.rounded()) },
                         set: { commit(point.id, Double($0), point.percent) }
                     ),
                     range: Int(range.lowerBound)...Int(range.upperBound),
-                    text: "\(Int(point.celsius.rounded()))°", width: 36
+                    unit: "°"
                 )
-                stepper(
-                    FanitoLocalization.string("Speed"),
+                .id(PointFieldID(preset: presetID, point: point.id))
+                FanPointValueField(
+                    title: FanitoLocalization.string("Speed"),
                     value: Binding(
                         get: { Int(point.percent.rounded()) },
                         set: { commit(point.id, point.celsius, Double($0)) }
                     ),
                     range: 0...100,
-                    text: "\(Int(point.percent.rounded()))%", width: 36
+                    unit: "%"
                 )
+                .id(PointFieldID(preset: presetID, point: point.id))
                 Text(
                     FanCurveEditing.rpmText(forPercent: point.percent, fans: fanController.fans)
                         .map { FanitoLocalization.format("About %@", $0) } ?? "—"
@@ -296,27 +250,6 @@ struct FanCurveSection: View {
         }
     }
 
-    private func stepper(
-        _ title: String, value: Binding<Int>, range: ClosedRange<Int>, text: String, width: CGFloat
-    ) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 12))
-                .foregroundStyle(FanitoSettingsTheme.secondaryText)
-            Stepper(value: value, in: range) {
-                Text(text)
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(FanitoSettingsTheme.primaryText)
-                    .frame(width: width, alignment: .trailing)
-            }
-            .fixedSize()
-            .fanitoHoverHighlight(in: RoundedRectangle(cornerRadius: 6, style: .continuous), outset: 2)
-            .fanitoPointingHand()
-            .accessibilityLabel(title)
-            .accessibilityValue(text)
-        }
-    }
-
     private func addPoint(after point: FanCurvePoint) {
         guard let next = curve.insertingPoint(after: point.id) else { return }
         let oldIDs = Set(curve.points.map(\.id))
@@ -328,5 +261,81 @@ struct FanCurveSection: View {
         guard let next = curve.removingPoint(point.id) else { return }
         selectedPointID = points[index > 0 ? index - 1 : 1].id
         fanController.updateCurve(next, for: presetID)
+    }
+}
+
+/// 控制点输入框的标识：预设 + 点。
+private struct PointFieldID: Hashable {
+    let preset: CoolingPresetID
+    let point: UUID
+}
+
+/// 控制点的数值：可以直接输入，回车或离开输入框时收进允许范围再提交；右边是最小号的上下箭头。
+private struct FanPointValueField: View {
+    let title: String
+    @Binding var value: Int
+    let range: ClosedRange<Int>
+    let unit: String
+
+    @State private var text = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(FanitoSettingsTheme.secondaryText)
+            HStack(spacing: 4) {
+                HStack(spacing: 1) {
+                    TextField(title, text: $text)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12).monospacedDigit())
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 24)
+                        .focused($isFocused)
+                        .onSubmit(commit)
+                    Text(unit)
+                        .font(.system(size: 12))
+                        .foregroundStyle(FanitoSettingsTheme.secondaryText)
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 22)
+                .background(FanitoSettingsTheme.controlFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                // 箭头从输入框里的数开始步进：打了字还没回车时点箭头也不丢掉刚打的数
+                Stepper(title, onIncrement: { step(1) }, onDecrement: { step(-1) })
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .fanitoHoverHighlight(in: RoundedRectangle(cornerRadius: 4, style: .continuous), outset: 2)
+                    .fanitoPointingHand()
+            }
+        }
+        .onAppear { text = "\(value)" }
+        // 拖点、点箭头改了值都同步到输入框；打字时值不变，不会被覆盖
+        .onChange(of: value) { _, newValue in text = "\(newValue)" }
+        .onChange(of: isFocused) { _, focused in
+            if !focused { commit() }
+        }
+        // 换点、换预设或关掉窗口时还没提交的输入，提交给这个输入框原来的点
+        .onDisappear(perform: commit)
+    }
+
+    private func step(_ delta: Int) {
+        // 先收进范围再步进：粘贴了超大的数时加一不会溢出
+        let typed = Int(text.trimmingCharacters(in: .whitespaces)) ?? value
+        let base = min(max(typed, range.lowerBound), range.upperBound)
+        let next = min(max(base + delta, range.lowerBound), range.upperBound)
+        text = "\(next)"
+        if next != value { value = next }
+    }
+
+    /// 解析输入并收进范围；不是数字就恢复成当前值。
+    private func commit() {
+        guard let typed = Int(text.trimmingCharacters(in: .whitespaces)) else {
+            text = "\(value)"
+            return
+        }
+        let clamped = min(max(typed, range.lowerBound), range.upperBound)
+        text = "\(clamped)"
+        if clamped != value { value = clamped }
     }
 }

@@ -18,7 +18,7 @@ struct FanitoApp: App {
     @AppStorage(PreferenceKey.appLanguage) private var appLanguage = AppLanguage.english.rawValue
 
     var body: some Scene {
-        let _ = appDelegate.configure(monitor: monitor) { openSettings() }
+        let _ = appDelegate.configure(monitor: monitor, fanController: fanController) { openSettings() }
         MenuBarExtra {
             ContentView(onOpenSettings: appDelegate.openSettings)
                 .environmentObject(monitor)

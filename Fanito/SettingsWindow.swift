@@ -7,6 +7,7 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
     weak var panelWindow: NSWindow?
     private weak var settingsWindow: NSWindow?
     private weak var monitor: SystemMonitor?
+    private weak var fanController: FanController?
     private var showSettings: (() -> Void)?
     private var defaultsObserver: NSObjectProtocol?
     private var mouseMovedMonitor: Any?
@@ -17,9 +18,32 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
         Self.shared = self
     }
 
-    func configure(monitor: SystemMonitor, opener: @escaping () -> Void) {
+    func configure(monitor: SystemMonitor, fanController: FanController, opener: @escaping () -> Void) {
         self.monitor = monitor
+        self.fanController = fanController
         showSettings = opener
+    }
+
+    /// 退出前先把风扇交还 macOS；交还要等服务回复，所以先回 terminateLater，结果出来再答复。
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let fanController else { return .terminateNow }
+        // 注销、关机、重启发来的退出带原因（kAEQuitAll / kAEShutDown / kAERestart / kAEReallyLogOut），这时不弹提示。
+        // 头文件把它定义成参数，常见写法按属性读，两处都看
+        let quitEvent = NSAppleEventManager.shared().currentAppleEvent
+        let isSystemShutdown = quitEvent?.paramDescriptor(forKeyword: kAEQuitReason) != nil
+            || quitEvent?.attributeDescriptor(forKeyword: kAEQuitReason) != nil
+        var immediate: Bool?
+        var isWaiting = false
+        fanController.handBackBeforeQuit(isSystemShutdown: isSystemShutdown) { shouldQuit in
+            if isWaiting {
+                sender.reply(toApplicationShouldTerminate: shouldQuit)
+            } else {
+                immediate = shouldQuit
+            }
+        }
+        if let immediate { return immediate ? .terminateNow : .terminateCancel }
+        isWaiting = true
+        return .terminateLater
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

@@ -7,8 +7,6 @@ enum FanPreferenceKey {
     /// 内置预设各自的曲线（JSON：预设 rawValue → 曲线）。
     static let builtInCurves = "fan.builtInCurves"
     static let customPresets = "fan.customPresets"
-    /// 放在面板里的预设标识，按顺序（字符串数组）。
-    static let pinnedPresets = "fan.pinnedPresets"
     static let manualPercent = "fan.manualPercent"
     static let syncManualFans = "fan.syncManualFans"
     /// 不同步时每个风扇各自的百分比（风扇序号字符串 → 百分比）。
