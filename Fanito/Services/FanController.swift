@@ -320,7 +320,7 @@ final class FanController: ObservableObject {
     func renamePreset(_ id: CoolingPresetID, to name: String) -> CustomPresetRules.NameProblem? {
         guard case .custom(let uuid) = id,
               let index = customPresets.firstIndex(where: { $0.id == uuid }) else { return .empty }
-        let taken = presets.filter { $0.id != id }.map(\.title)
+        let taken = CustomPresetRules.reservedNames + customPresets.filter { $0.id != uuid }.map(\.name)
         if let problem = CustomPresetRules.problem(with: name, takenNames: taken) { return problem }
         customPresets[index].name = CustomPresetRules.normalized(name)
         CustomCoolingPresetStore.save(customPresets, defaults: defaults)
@@ -340,6 +340,7 @@ final class FanController: ObservableObject {
     /// 保存曲线（自动整理合法）。正在运行的预设会立即重新下发。
     func updateCurve(_ curve: FanCurveProfile, for id: CoolingPresetID) {
         let cleaned = curve.sanitized()
+        guard cleaned != self.curve(for: id) else { return }
         switch id {
         case .builtIn(let preset):
             builtInCurves[preset] = cleaned
@@ -406,24 +407,38 @@ final class FanController: ObservableObject {
 
     /// 由 App 每次采样后调用：更新风扇和温度（实际状态），重新计算目标转速，再对账。
     func update(with snapshot: SystemSnapshot) {
+        guard !isPausedForSleep, snapshot.sampledAt >= wakeUptime else { return }
         fans = snapshot.power.fans
         // 以 SMC 报告的风扇数为准：某只风扇转速没读到时采样会少一只，不能拿残缺的列表下发
         knownFanCount = max(knownFanCount, snapshot.power.reportedFanCount, fans.count)
         forceTestSet = snapshot.power.fanForceTestSet
         if forceTestSet != nil { hasForceTest = true }
-        temperatureReading = FanTemperatureReading(snapshot: snapshot)
+        var reading = FanTemperatureReading(snapshot: snapshot)
+        if !snapshot.didSampleChip {
+            reading.cpuCelsius = temperatureReading?.cpuCelsius
+            reading.gpuCelsius = temperatureReading?.gpuCelsius
+            reading.batteryCelsius = temperatureReading?.batteryCelsius
+        }
+        if !snapshot.didSampleSSD { reading.ssdCelsius = temperatureReading?.ssdCelsius }
+        temperatureReading = reading
         helper.setExpectedFanCount(knownFanCount)
         pollServiceStatus()
         if needsInitialApply { restoreLastModeAtLaunch() }
         // 服务没就绪时预设还没生效，不跑曲线评估，也就不会因为暂时缺温度把等着的选择放弃掉
-        if case .preset(let id) = mode, !isPausedForSleep, !needsInitialApply, serviceState == .ready {
+        if case .preset(let id) = mode, !needsInitialApply, serviceState == .ready {
+            let sensor = curve(for: id).sensor
+            let sampled = sensor == .ssd ? snapshot.didSampleSSD : snapshot.didSampleChip
+            if controlEngaged, sampled, sensor.temperature(in: reading) != nil {
+                renewTemperatureTimeout()
+            }
+            if checkTemperatureTimeout() { return }
             stepCurve(for: id)
         } else {
             // 曲线没在评估（等服务、睡眠中、启动恢复前）：目标跟着当前温度走，不留旧值当下次下发的基准
             if case .preset = mode { appliedPercent = nil }
             recomputeTargets()
         }
-        reconcile()
+        reconcile(targetsUpdated: true)
     }
 
     // MARK: - 换算
@@ -452,6 +467,8 @@ final class FanController: ObservableObject {
     private var powerObserver: SystemPowerObserver?
     private var observers: [NSObjectProtocol] = []
     private var isPausedForSleep = false
+    var onWake: (() -> Void)?
+    private var wakeUptime: TimeInterval = 0
     /// 手动倒计时暂停时剩下的秒数（睡眠中，或风扇被交还而手动期望还在）；手动重新确认生效时接着走。
     private var pausedHandBackRemaining: TimeInterval?
     /// 退出流程已接手交还，对账不再发起操作。
@@ -499,7 +516,8 @@ final class FanController: ObservableObject {
     /// 硬件确认过的预设输出百分比；曲线的滞后、步长和「是否重写」都以它为准，失败后清空。
     private var confirmedPercent: Double?
     private var lastCurveStepUptime: TimeInterval = 0
-    private var missingTemperatureSteps = 0
+    private var temperatureDeadline: TimeInterval?
+    private var temperatureTimeoutTask: Task<Void, Never>?
 
     // 服务、启动
     private var needsInitialApply = false
@@ -533,8 +551,12 @@ final class FanController: ObservableObject {
     init(
         helper: FanHelperControlling? = nil,
         serviceManager: FanServiceControlling? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        sleep: @escaping @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
     ) {
+        self.clock = clock
+        self.sleep = sleep
         self.helper = helper ?? FanHelperClient()
         self.serviceManager = serviceManager ?? FanServiceManager()
         self.defaults = defaults
@@ -586,9 +608,9 @@ final class FanController: ObservableObject {
         }
         mode = initial
         needsInitialApply = initial != .automatic
-        launchRestoreDeadline = ProcessInfo.processInfo.systemUptime + Self.launchRestoreTimeout
+        launchRestoreDeadline = clock() + Self.launchRestoreTimeout
         refreshThermalDemand()
-        startBackend()
+        startBackend(observeSystem: helper == nil)
     }
 
     // MARK: - 私有
@@ -665,16 +687,16 @@ final class FanController: ObservableObject {
     private func scheduleHandBack(remaining: TimeInterval? = nil) {
         handBackTask?.cancel()
         handBackTask = nil
+        if remaining == nil { pausedHandBackRemaining = nil }
         guard mode == .manual, remaining != nil || activeMode == .manual,
               let total = automaticRestoreDuration.seconds else {
             handBackDeadline = nil
             return
         }
-        if remaining == nil { pausedHandBackRemaining = nil }
         let seconds = remaining ?? total
         handBackDeadline = Date().addingTimeInterval(seconds)
-        handBackTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(seconds))
+        handBackTask = Task { [weak self, sleep] in
+            try? await sleep(seconds)
             guard !Task.isCancelled else { return }
             self?.selectAutomatic()
         }
@@ -744,8 +766,7 @@ final class FanController: ObservableObject {
         case lockout
     }
 
-    /// 曲线连续多少步（每步 `FanCurveControlTarget.stepInterval` 秒）读不到温度就交还 macOS，约 30 秒。
-    private static let missingTemperatureLimit = 15
+    private static let temperatureTimeout: TimeInterval = 30
     /// 启动时等服务和读数就绪的最长时间（秒）。
     private static let launchRestoreTimeout: TimeInterval = 30
     /// 唤醒后等这么久再重新下发：SMC 刚醒来时回答很慢。
@@ -773,7 +794,9 @@ final class FanController: ObservableObject {
     /// 上次退出没交还成功（或被强制结束）时，下次启动据此把留下的手动交还。
     private static let mayHoldFansKey = "fan.mayHoldFans"
 
-    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private let clock: () -> TimeInterval
+    private let sleep: @MainActor (TimeInterval) async throws -> Void
+    private var uptime: TimeInterval { clock() }
 
     private var mayHoldFans: Bool { defaults.bool(forKey: Self.mayHoldFansKey) }
 
@@ -784,10 +807,13 @@ final class FanController: ObservableObject {
     }
 
     /// 启动后台通道：服务连接、睡眠唤醒、终止、回到前台。
-    private func startBackend() {
+    private func startBackend(observeSystem: Bool) {
         helper.onConnectionReset = { [weak self] in
             Task { @MainActor [weak self] in self?.connectionDidReset() }
         }
+        defer { refreshServiceStatus() }
+        // 假服务由测试主动发送睡眠、唤醒与退出事件。
+        guard observeSystem else { return }
         powerObserver = SystemPowerObserver(name: FanitoService.appBundleID) { [weak self] event in
             // 回调在主 run loop 上，直接进入主线程隔离
             MainActor.assumeIsolated { self?.handlePowerEvent(event) }
@@ -810,13 +836,12 @@ final class FanController: ObservableObject {
                 self.refreshServiceStatus()
             }
         })
-        refreshServiceStatus()
     }
 
     // MARK: 对账
 
     /// 比较期望和实际，需要时发起一次写入或交还。
-    private func reconcile() {
+    private func reconcile(targetsUpdated: Bool = false) {
         guard !isPausedForSleep, !needsInitialApply, !isQuitting, !restoreInFlight else { return }
         // 写入在途（多半在等 Ftst 解锁）时只有「交还」能插队：用户点了自动就马上发，不用等解锁做完
         guard !writeInFlight || mode == .automatic else { return }
@@ -828,6 +853,7 @@ final class FanController: ObservableObject {
         if mode == .automatic {
             reconcileAutomatic()
         } else {
+            if !targetsUpdated { recomputeTargets() }
             reconcileControl(now: now)
         }
     }
@@ -884,7 +910,6 @@ final class FanController: ObservableObject {
             }
             return
         }
-        recomputeTargets()
         var targets: [Int: Float] = [:]
         var missing: [Int] = []
         for (fan, rpm) in zip(fans, targetRPMs) {
@@ -971,8 +996,8 @@ final class FanController: ObservableObject {
     private func scheduleReconcile(at time: TimeInterval) {
         reconcileTask?.cancel()
         let delay = max(0, time - uptime)
-        reconcileTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
+        reconcileTask = Task { [weak self, sleep] in
+            try? await sleep(delay)
             guard !Task.isCancelled else { return }
             self?.reconcile()
         }
@@ -996,6 +1021,7 @@ final class FanController: ObservableObject {
         forceWrite = false
         // 先记下「可能占着风扇」，写到一半 App 被结束时下次启动也知道要交还
         controlEngaged = true
+        if case .preset = mode, temperatureDeadline == nil { renewTemperatureTimeout() }
         setMayHoldFans(true)
         refreshThermalDemand()
         let client = helper
@@ -1176,6 +1202,7 @@ final class FanController: ObservableObject {
             handBackDeadline = nil
         }
         restoreFailures = 0
+        cancelTemperatureTimeout()
         controlEngaged = false
         isControlling = false
         activeMode = .automatic
@@ -1231,8 +1258,38 @@ final class FanController: ObservableObject {
     private func resetCurveState() {
         appliedPercent = nil
         confirmedPercent = nil
-        missingTemperatureSteps = 0
+        cancelTemperatureTimeout()
         lastCurveStepUptime = 0
+    }
+
+    private func renewTemperatureTimeout() {
+        temperatureDeadline = uptime + Self.temperatureTimeout
+        if temperatureTimeoutTask == nil { scheduleTemperatureTimeout() }
+    }
+
+    private func cancelTemperatureTimeout() {
+        temperatureTimeoutTask?.cancel()
+        temperatureTimeoutTask = nil
+        temperatureDeadline = nil
+    }
+
+    /// 即使采样停止或解锁尚未完成也要交还。新读数只延后期限，不必每次重建任务。
+    private func scheduleTemperatureTimeout() {
+        guard let deadline = temperatureDeadline else { return }
+        let delay = max(0, deadline - uptime)
+        temperatureTimeoutTask = Task { [weak self, sleep] in
+            try? await sleep(delay)
+            guard !Task.isCancelled, let self else { return }
+            if !checkTemperatureTimeout() { scheduleTemperatureTimeout() }
+        }
+    }
+
+    private func checkTemperatureTimeout() -> Bool {
+        guard let deadline = temperatureDeadline, uptime >= deadline else { return false }
+        cancelTemperatureTimeout()
+        guard !isQuitting, controlEngaged, case .preset = mode else { return false }
+        giveUp(message: FanitoLocalization.string("The temperature sensor is unavailable."), lockout: false)
+        return true
     }
 
     /// 预设（曲线）模式下每次采样调用：按 `stepInterval` 的节奏评估一次，
@@ -1247,17 +1304,9 @@ final class FanController: ObservableObject {
         lastCurveStepUptime = now
         let profile = curve(for: id)
         guard let celsius = currentTemperature(for: id) else {
-            missingTemperatureSteps += 1
             recomputeTargets()
-            if missingTemperatureSteps >= Self.missingTemperatureLimit {
-                giveUp(
-                    message: FanitoLocalization.string("The temperature sensor is unavailable."),
-                    lockout: false
-                )
-            }
             return
         }
-        missingTemperatureSteps = 0
         let target = FanCurveControlTarget.percent(
             profile: profile, temperature: celsius, previous: confirmedPercent, force: false
         )
@@ -1441,8 +1490,8 @@ final class FanController: ObservableObject {
             sleepEpoch += 1
             reconcileTask?.cancel()
             lastSentTargets = nil
-            appliedPercent = nil
-            confirmedPercent = nil
+            resetCurveState()
+            temperatureReading = nil
             if pausedHandBackRemaining == nil, let deadline = handBackDeadline {
                 pausedHandBackRemaining = max(0, deadline.timeIntervalSinceNow)
             }
@@ -1455,6 +1504,8 @@ final class FanController: ObservableObject {
         case .didWake(.full):
             guard isPausedForSleep else { return }
             isPausedForSleep = false
+            wakeUptime = uptime
+            onWake?()
             // 手动倒计时等醒来后的写入确认生效再接着走（见 writeSucceeded），睡眠和重新接管的时间不算
             restartLockoutRetryBackoff()
             // 唤醒后重新下发是新的恢复请求：不沿用睡前那次操作的失败上限和次数
@@ -1488,8 +1539,8 @@ final class FanController: ObservableObject {
         }
         lockoutNextDelay = delay
         refreshLockoutNotice()
-        lockoutTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        lockoutTask = Task { [weak self, sleep] in
+            do { try await sleep(delay) } catch { return }
             self?.runLockoutAttempt()
         }
     }

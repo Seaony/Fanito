@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 import os
 
 enum FanHardwareError: LocalizedError {
@@ -117,18 +118,14 @@ final class AppleSMCKeyStore: SMCKeyStore {
 
     /// 表示连接本身没了、而不是 SMC 拒绝的返回码。
     static func isConnectionLost(_ code: Int32) -> Bool {
-        connectionLostCodes.contains(UInt32(bitPattern: code))
+        switch code {
+        case MACH_SEND_INVALID_DEST, MACH_SEND_INVALID_RIGHT, MIG_SERVER_DIED,
+             kIOReturnNoDevice, kIOReturnNotOpen, kIOReturnNotAttached, kIOReturnOffline:
+            true
+        default:
+            false
+        }
     }
-
-    private static let connectionLostCodes: Set<UInt32> = [
-        0x1000_0003, // MACH_SEND_INVALID_DEST：端口已失效
-        0x1000_0007, // MACH_SEND_INVALID_RIGHT
-        UInt32(bitPattern: -308), // MIG_SERVER_DIED
-        0xE000_02C0, // kIOReturnNoDevice
-        0xE000_02CD, // kIOReturnNotOpen，桥接层没有连接时也返回它
-        0xE000_02D9, // kIOReturnNotAttached
-        0xE000_02E8, // kIOReturnOffline
-    ]
 
     private static func key(_ string: String) -> UInt32 {
         string.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
@@ -206,6 +203,8 @@ final class FanHardwareDriver {
     private var probedForceTest = false
 
     private let abort: UnlockAbort
+    /// 驱动内部的写入回滚也可能完成交还，所有退出路径共用这一份状态。
+    private(set) var needsAutomaticRestore = false
 
     convenience init(abort: UnlockAbort = UnlockAbort()) throws {
         try self.init(store: AppleSMCKeyStore(), abort: abort)
@@ -236,8 +235,8 @@ final class FanHardwareDriver {
     }
 
     deinit {
-        // 交还系统策略比保留手动预设更重要。这之后 store 才会关闭 SMC 连接。
-        try? restoreAutomatic()
+        // 退出交还失败时，在关闭 SMC 连接前再试一次。
+        if needsAutomaticRestore { try? restoreAutomatic() }
     }
 
     private func fanCount() throws -> Int {
@@ -270,6 +269,7 @@ final class FanHardwareDriver {
             throw FanHardwareError.incompleteFanSet(expected: count, received: rpmByFan.count)
         }
         let limits = try limits(of: rpmByFan.keys.sorted())
+        needsAutomaticRestore = true
         do {
             for fan in limits {
                 let rpm = rpmByFan[fan.index] ?? fan.minimum
@@ -291,6 +291,8 @@ final class FanHardwareDriver {
     /// SMC 的切换是异步的，写完立刻读回仍是手动，不能据此判失败（以前就因此每次都报交还失败）。
     /// 成败以最终读回的硬件状态为准：中途某次写入出错、但读回已确认交还时不算失败，写入的错误只用来说明没交还的原因。
     func restoreAutomatic() throws {
+        // 新进程也可能受托交还上次遗留的手动状态。确认读回之前保留兜底。
+        needsAutomaticRestore = true
         let count = try fanCount()
 
         var probeError: Error?
@@ -342,6 +344,7 @@ final class FanHardwareDriver {
         // 模式键是猜的又没能确认交还时，把探测失败的原因一起报出去
         if !stillManual.isEmpty, let probeError { errors.note(probeError) }
         if let error = errors.first { throw error }
+        needsAutomaticRestore = false
     }
 
     /// 轮询读回 Ftst，到期限前变成 0 返回 true。

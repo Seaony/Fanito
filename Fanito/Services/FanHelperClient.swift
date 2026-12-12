@@ -175,14 +175,21 @@ nonisolated final class FanHelperClient: FanHelperControlling, @unchecked Sendab
     private var connection: NSXPCConnection?
     private var connectionGenerations = HelperConnectionGenerations()
     private let requestTimeout: TimeInterval
+    private let makeConnection: @Sendable () -> NSXPCConnection
     /// 在拿到真实风扇数之前，按服务接受的最大数量估计超时。
     private var expectedFanCount = FanControlTiming.maximumFanCount
     /// 连接被拆掉后调用（回复超时，或服务进程中断）。
     /// 服务在最后一个客户端断开时会交还 macOS，所以持有者必须重新下发它认为仍在生效的模式。
     var onConnectionReset: (@Sendable () -> Void)?
 
-    init(requestTimeout: TimeInterval = 3) {
+    init(
+        requestTimeout: TimeInterval = 3,
+        makeConnection: @escaping @Sendable () -> NSXPCConnection = {
+            NSXPCConnection(machServiceName: FanitoService.helperBundleID, options: .privileged)
+        }
+    ) {
         self.requestTimeout = max(requestTimeout, 0.01)
+        self.makeConnection = makeConnection
     }
 
     func setExpectedFanCount(_ count: Int) {
@@ -223,8 +230,9 @@ nonisolated final class FanHelperClient: FanHelperControlling, @unchecked Sendab
     func runningBuild() async throws -> String {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
             let gate = ReplyGate()
-            scheduleTimeout(for: gate, continuation: continuation)
-            guard let proxy = proxy(error: { error in
+            let (connection, generation) = activeConnection()
+            scheduleTimeout(for: gate, generation: generation, continuation: continuation)
+            guard let proxy = proxy(using: connection, error: { error in
                 gate.once { continuation.resume(throwing: error) }
             }) else {
                 gate.once { continuation.resume(throwing: Self.connectFailure()) }
@@ -241,7 +249,8 @@ nonisolated final class FanHelperClient: FanHelperControlling, @unchecked Sendab
         let semaphore = DispatchSemaphore(value: 0)
         let result = ResultBox()
         let gate = ReplyGate()
-        guard let proxy = proxy(error: { _ in gate.once { semaphore.signal() } }) else { return false }
+        let connection = activeConnection().connection
+        guard let proxy = proxy(using: connection, error: { _ in gate.once { semaphore.signal() } }) else { return false }
         proxy.restoreAutomatic { success, _ in
             gate.once {
                 result.value = success
@@ -268,8 +277,9 @@ nonisolated final class FanHelperClient: FanHelperControlling, @unchecked Sendab
     ) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let gate = ReplyGate()
-            scheduleTimeout(for: gate, continuation: continuation, after: writeTimeout)
-            guard let proxy = proxy(error: { error in
+            let (connection, generation) = activeConnection()
+            scheduleTimeout(for: gate, generation: generation, continuation: continuation, after: writeTimeout)
+            guard let proxy = proxy(using: connection, error: { error in
                 gate.once { continuation.resume(throwing: error) }
             }) else {
                 gate.once { continuation.resume(throwing: Self.connectFailure()) }
@@ -289,12 +299,13 @@ nonisolated final class FanHelperClient: FanHelperControlling, @unchecked Sendab
 
     private func scheduleTimeout<Value>(
         for gate: ReplyGate,
+        generation: UInt64,
         continuation: CheckedContinuation<Value, Error>,
         after timeout: TimeInterval? = nil
     ) {
         gate.scheduleTimeout(after: timeout ?? requestTimeout) { [weak self] in
-            // 超时后这条连接不能再用，否则下一次切换也会卡住。
-            self?.invalidateConnection()
+            // 只拆掉发起请求的连接，旧请求超时不能中断已经恢复的新连接。
+            self?.clearConnection(generation: generation, notify: true, invalidate: true)
             continuation.resume(
                 throwing: HelperClientError(
                     message: "The fan control service did not respond",
@@ -306,9 +317,9 @@ nonisolated final class FanHelperClient: FanHelperControlling, @unchecked Sendab
     }
 
     private func proxy(
+        using connection: NSXPCConnection,
         error handler: @escaping @Sendable (Error) -> Void
     ) -> FanitoHelperProtocol? {
-        let connection = activeConnection()
         return connection.remoteObjectProxyWithErrorHandler { error in
             handler(HelperClientError(
                 message: error.localizedDescription,
@@ -318,16 +329,13 @@ nonisolated final class FanHelperClient: FanHelperControlling, @unchecked Sendab
         } as? FanitoHelperProtocol
     }
 
-    private func activeConnection() -> NSXPCConnection {
+    private func activeConnection() -> (connection: NSXPCConnection, generation: UInt64) {
         lock.lock()
+        defer { lock.unlock() }
         if let connection {
-            lock.unlock()
-            return connection
+            return (connection, connectionGenerations.current)
         }
-        let newConnection = NSXPCConnection(
-            machServiceName: FanitoService.helperBundleID,
-            options: .privileged
-        )
+        let newConnection = makeConnection()
         let generation = connectionGenerations.issue()
         newConnection.remoteObjectInterface = NSXPCInterface(with: FanitoHelperProtocol.self)
         newConnection.invalidationHandler = { [weak self] in
@@ -339,24 +347,18 @@ nonisolated final class FanHelperClient: FanHelperControlling, @unchecked Sendab
         }
         newConnection.resume()
         connection = newConnection
-        lock.unlock()
-        return newConnection
+        return (newConnection, generation)
     }
 
-    private func clearConnection(generation: UInt64, notify: Bool) {
+    private func clearConnection(generation: UInt64, notify: Bool, invalidate: Bool = false) {
         lock.lock()
-        let isCurrent = connectionGenerations.isCurrent(generation)
-        if isCurrent { connection = nil }
-        lock.unlock()
-        if isCurrent, notify { onConnectionReset?() }
-    }
-
-    private func invalidateConnection() {
-        lock.lock()
-        let current = connection
+        guard let current = connection, connectionGenerations.isCurrent(generation) else {
+            lock.unlock()
+            return
+        }
         connection = nil
         lock.unlock()
-        current?.invalidate()
-        if current != nil { onConnectionReset?() }
+        if invalidate { current.invalidate() }
+        if notify { onConnectionReset?() }
     }
 }

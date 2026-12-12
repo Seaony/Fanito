@@ -3,29 +3,43 @@ import UserNotifications
 
 @MainActor
 final class AlertMonitor {
-    /// A single 0.5s sample over the line is noise — a build, a page load — and
-    /// alerting on it turns every burst into a banner. The limit has to hold for
-    /// this long before it counts.
     private static let sustainInterval: TimeInterval = 30
+    private let defaults: UserDefaults
+    private let send: (UNNotificationRequest) -> Void
+    private var lastNotification: [String: TimeInterval] = [:]
+    private var exceededSince: [String: TimeInterval] = [:]
 
-    private var activeAlerts: Set<String> = []
-    private var lastNotification: [String: Date] = [:]
-    private var exceededSince: [String: Date] = [:]
+    /// 只在确认持续越线期间加快复查，避免长期高占用让采样一直提频。
+    var needsTemperatureRefresh: Bool { exceededSince["temperature"] != nil && lastNotification["temperature"] == nil }
+    var needsVolumeRefresh: Bool { exceededSince["disk"] != nil && lastNotification["disk"] == nil }
 
     private var alertsEnabled = false
     private var repeatAlerts = false
     private var alertSounds = true
-    private var cpuThreshold = 85.0
-    private var memoryThreshold = 90.0
-    private var temperatureThreshold = 80.0
-    private var diskThreshold = 90.0
+    private var cpuThreshold = 85.0 {
+        didSet { if cpuThreshold != oldValue { reset("cpu") } }
+    }
+    private var memoryThreshold = 90.0 {
+        didSet { if memoryThreshold != oldValue { reset("memory") } }
+    }
+    private var temperatureThreshold = 80.0 {
+        didSet { if temperatureThreshold != oldValue { reset("temperature") } }
+    }
+    private var diskThreshold = 90.0 {
+        didSet { if diskThreshold != oldValue { reset("disk") } }
+    }
     private var defaultsObserver: NSObjectProtocol?
 
-    init() {
+    init(
+        defaults: UserDefaults = .standard,
+        send: @escaping (UNNotificationRequest) -> Void = { UNUserNotificationCenter.current().add($0) }
+    ) {
+        self.defaults = defaults
+        self.send = send
         reloadPreferences()
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
-            object: nil,
+            object: defaults,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.reloadPreferences() }
@@ -37,8 +51,8 @@ final class AlertMonitor {
     }
 
     private func reloadPreferences() {
-        let defaults = UserDefaults.standard
         alertsEnabled = defaults.bool(forKey: PreferenceKey.notificationAlerts)
+        if !alertsEnabled { resetAfterSleep() }
         repeatAlerts = defaults.bool(forKey: PreferenceKey.repeatAlerts)
         alertSounds = defaults.object(forKey: PreferenceKey.alertSounds) == nil
             ? true : defaults.bool(forKey: PreferenceKey.alertSounds)
@@ -52,68 +66,73 @@ final class AlertMonitor {
         diskThreshold = disk == 0 ? 90 : disk
     }
 
-    func evaluate(_ snapshot: SystemSnapshot) {
-        guard alertsEnabled else {
-            if !activeAlerts.isEmpty || !exceededSince.isEmpty || !lastNotification.isEmpty {
-                activeAlerts.removeAll()
-                lastNotification.removeAll()
-                exceededSince.removeAll()
-            }
-            return
-        }
+    func resetAfterSleep() {
+        lastNotification.removeAll()
+        exceededSince.removeAll()
+    }
+
+    func evaluate(_ snapshot: SystemSnapshot, now: TimeInterval) {
+        guard alertsEnabled else { return }
 
         evaluate(
             id: "cpu",
             titleKey: "CPU usage is high",
             value: snapshot.cpu.total,
-            threshold: cpuThreshold
+            threshold: cpuThreshold,
+            now: now
         )
         evaluate(
             id: "memory",
             titleKey: "Memory usage is high",
             value: snapshot.memory.usedPercent,
-            threshold: memoryThreshold
+            threshold: memoryThreshold,
+            now: now
         )
-        if let temperature = snapshot.power.cpuTemperatureCelsius {
+        evaluateTemperature(snapshot, now: now)
+        if snapshot.didSampleVolume {
             evaluate(
-                id: "temperature",
-                titleKey: "CPU temperature is high",
-                value: temperature,
-                threshold: temperatureThreshold,
-                unit: "°C"
+                id: "disk",
+                titleKey: "System disk is nearly full",
+                value: snapshot.volumes.first { $0.mountPath == "/" }?.usedPercent,
+                threshold: diskThreshold,
+                now: now
             )
-        } else {
-            reset("temperature")
         }
+    }
+
+    /// 温控单独补采时只检查温度，快照缓存不能证明读数持续越线。
+    func evaluateTemperature(_ snapshot: SystemSnapshot, now: TimeInterval) {
+        guard alertsEnabled, snapshot.didSampleChip else { return }
         evaluate(
-            id: "disk",
-            titleKey: "System disk is nearly full",
-            value: snapshot.volumes.first { $0.mountPath == "/" }?.usedPercent ?? 0,
-            threshold: diskThreshold
+            id: "temperature",
+            titleKey: "CPU temperature is high",
+            value: snapshot.power.cpuTemperatureCelsius,
+            threshold: temperatureThreshold,
+            now: now,
+            unit: "°C"
         )
     }
 
     private func evaluate(
         id: String,
         titleKey: String,
-        value: Double,
+        value: Double?,
         threshold: Double,
+        now: TimeInterval,
         unit: String = "%"
     ) {
-        guard value >= threshold else {
+        guard let value, value >= threshold else {
             reset(id)
             return
         }
 
-        let now = Date()
-        let since = exceededSince[id] ?? now
-        exceededSince[id] = since
-        guard now.timeIntervalSince(since) >= Self.sustainInterval else { return }
+        guard let since = exceededSince[id] else {
+            exceededSince[id] = now
+            return
+        }
+        guard now - since >= Self.sustainInterval else { return }
 
-        let canRepeat = repeatAlerts && now.timeIntervalSince(lastNotification[id] ?? .distantPast) >= 300
-        guard !activeAlerts.contains(id) || canRepeat else { return }
-
-        activeAlerts.insert(id)
+        if let last = lastNotification[id], !repeatAlerts || now - last < 300 { return }
         lastNotification[id] = now
 
         let content = UNMutableNotificationContent()
@@ -129,12 +148,10 @@ final class AlertMonitor {
         if alertSounds {
             content.sound = .default
         }
-        let request = UNNotificationRequest(identifier: "fanito.\(id).\(now.timeIntervalSince1970)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
+        send(UNNotificationRequest(identifier: "fanito.\(id).\(now)", content: content, trigger: nil))
     }
 
     private func reset(_ id: String) {
-        activeAlerts.remove(id)
         lastNotification.removeValue(forKey: id)
         exceededSince.removeValue(forKey: id)
     }

@@ -21,6 +21,7 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
     func configure(monitor: SystemMonitor, fanController: FanController, opener: @escaping () -> Void) {
         self.monitor = monitor
         self.fanController = fanController
+        monitor.connect(fanController)
         showSettings = opener
     }
 

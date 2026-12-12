@@ -2,7 +2,7 @@ import XCTest
 @testable import Fanito
 
 /// 风扇控制器的场景测试：假服务 + 临时偏好存储，不连真实服务、不碰风扇和用户设置。
-/// 每个场景对应一个真实出过或审查报过的问题；重试、退避按真实的秒数等。
+/// 对短延时保留真实时序，长倒计时通过注入时钟或放行等待来验证。
 @MainActor
 final class FanControllerTests: XCTestCase {
     /// 测试专用的偏好域，每个测试开始前清空、结束后连文件一起删掉。
@@ -100,6 +100,181 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), "automatic")
     }
 
+    func testInstallationFailureThenApprovalDoesNotStartDeletedPreset() async throws {
+        service.status = .notRegistered
+        let controller = makeController()
+        service.registrationError = CocoaError(.fileWriteNoPermission)
+        controller.installService()
+        XCTAssertEqual(controller.serviceState, .notInstalled)
+        XCTAssertNotNil(controller.lastError)
+        XCTAssertFalse(service.openedSettings)
+
+        service.registrationError = nil
+        service.registrationResult = .requiresApproval
+        controller.installService()
+        XCTAssertEqual(controller.serviceState, .requiresApproval)
+        XCTAssertTrue(service.openedSettings)
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        let id = try XCTUnwrap(controller.createPreset())
+        controller.selectPreset(id)
+        controller.deletePreset(id)
+        service.status = .enabled
+        controller.refreshServiceStatus()
+        try await waitUntil { controller.serviceState == .ready }
+        XCTAssertEqual(controller.mode, .automatic)
+        XCTAssertTrue(helper.writes.isEmpty)
+    }
+
+    func testOutdatedServiceMigratesOnlyOnceBeforeLaunchRestore() async throws {
+        defaults.set("manual", forKey: FanPreferenceKey.lastMode)
+        service.needsUpdate = true
+        let controller = makeController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        try await waitUntil { controller.activeMode == .manual }
+        XCTAssertEqual(service.reRegistrations, 1)
+        XCTAssertEqual(helper.writes, [[0: 3100, 1: 3100]])
+    }
+
+    func testDisconnectedServiceReinstallsAndReappliesTarget() async throws {
+        let controller = try await makeReadyController()
+        try await engage(controller, .builtIn(.strong))
+        helper.buildError = HelperClientError(message: "offline", isConnectionFailure: true)
+        helper.onConnectionReset?()
+        try await waitUntil {
+            if case .unavailable = controller.serviceState { return true }
+            return false
+        }
+        XCTAssertEqual(helper.writes.count, 1)
+        helper.buildError = nil
+        controller.installService()
+        try await waitUntil { helper.writes.count == 2 && !controller.isApplying }
+        XCTAssertEqual(service.reRegistrations, 1)
+        XCTAssertEqual(controller.serviceState, .ready)
+        XCTAssertEqual(helper.writes.first, helper.writes.last)
+        XCTAssertEqual(helper.restores, 0)
+    }
+
+    func testLaunchTimeoutPreservesChoiceButDoesNotStartLater() async throws {
+        defaults.set("preset:builtin:quiet", forKey: FanPreferenceKey.lastMode)
+        var now = 100.0
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        controller.update(with: snapshot(fans: []))
+        XCTAssertEqual(controller.mode, .preset(.builtIn(.quiet)))
+        now += 30
+        var cold = snapshot(fans: [fan(0), fan(1)])
+        cold.power.cpuTemperatureCelsius = nil
+        cold.power.gpuTemperatureCelsius = nil
+        controller.update(with: cold)
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        XCTAssertEqual(controller.mode, .automatic)
+        XCTAssertNotNil(controller.lastError)
+        XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), "preset:builtin:quiet")
+        XCTAssertTrue(helper.writes.isEmpty)
+    }
+
+    // MARK: - 手动转速与预设存储
+
+    func testIndependentSpeedsSurviveRelaunchAndResyncToFirstFan() async throws {
+        let first = try await makeReadyController()
+        let sample = snapshot(fans: [fan(0), fan(1, maximum: 6200)])
+        first.update(with: sample)
+        first.automaticRestoreDuration = .never
+        first.setSyncManualFans(false)
+        first.setManualPercent(25)
+        first.setManualPercent(110, forFan: 1)
+        first.selectManual()
+        try await waitUntil { first.activeMode == .manual }
+        XCTAssertEqual(helper.writes.last, [0: 2150, 1: 6200])
+        first.handBackForQuit()
+
+        let restored = try await makeReadyController()
+        restored.update(with: sample)
+        try await waitUntil { restored.activeMode == .manual }
+        XCTAssertFalse(restored.syncManualFans)
+        XCTAssertEqual(restored.manualPercent(forFan: 1), 100)
+        XCTAssertNil(restored.handBackDeadline)
+        XCTAssertEqual(helper.writes.last, [0: 2150, 1: 6200])
+        restored.setSyncManualFans(true)
+        try await waitUntil { !restored.isApplying }
+        XCTAssertEqual(helper.writes.last, [0: 2150, 1: 2450])
+        restored.launchBehavior = .handBackToSystem
+        restored.handBackForQuit()
+        let automatic = try await makeReadyController()
+        automatic.update(with: sample)
+        XCTAssertEqual(automatic.mode, .automatic)
+        XCTAssertEqual(helper.writes.count, 3)
+        XCTAssertEqual(helper.restores, 2)
+    }
+
+    func testTimedManualControlHandsBackOnlyWhenDeadlineFires() async throws {
+        let expiry = Gate()
+        defer { expiry.open() }
+        var delays: [TimeInterval] = []
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, sleep: { delay in
+            delays.append(delay)
+            await expiry.wait()
+        })
+        try await waitUntil { controller.serviceState == .ready }
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        controller.automaticRestoreDuration = .fifteenMinutes
+        controller.selectManual()
+        try await waitUntil { !delays.isEmpty }
+        XCTAssertEqual(delays, [900])
+        XCTAssertEqual(controller.activeMode, .manual)
+        XCTAssertEqual(helper.restores, 0)
+        expiry.open()
+        try await waitUntil { helper.restores == 1 && !controller.isApplying }
+        XCTAssertNil(controller.handBackDeadline)
+        XCTAssertEqual(controller.activeMode, .automatic)
+        XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), "automatic")
+    }
+
+    func testCustomCurveRestoresByIDAndDeletionHandsBack() async throws {
+        let first = try await makeReadyController()
+        let id = try XCTUnwrap(first.createPreset())
+        XCTAssertNil(first.createPreset())
+        XCTAssertNil(first.renamePreset(id, to: " 夜间 "))
+        first.updateCurve(BuiltInCoolingPreset.strong.factoryCurve, for: id)
+        try await engage(first, id)
+        first.handBackForQuit()
+        let restored = try await makeReadyController()
+        restored.update(with: snapshot(fans: [fan(0), fan(1)]))
+        try await waitUntil { restored.activeMode == .preset(id) }
+        XCTAssertEqual(restored.presets.first(where: { $0.isRunning })?.title, "夜间")
+        XCTAssertEqual(helper.writes.last, [0: 2530, 1: 2530])
+        XCTAssertFalse(restored.hasFactoryCurve(id))
+        restored.resetToFactory(id)
+        try await waitUntil { !restored.isApplying }
+        XCTAssertTrue(restored.hasFactoryCurve(id))
+        XCTAssertEqual(restored.curve(for: id), BuiltInCoolingPreset.balanced.factoryCurve)
+        restored.deletePreset(id)
+        try await waitUntil { restored.activeMode == .automatic }
+        XCTAssertEqual(helper.restores, 2)
+        XCTAssertTrue(CustomCoolingPresetStore.load(defaults: defaults).isEmpty)
+        XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), "automatic")
+    }
+
+    func testMissingSensorCannotOverrideManualControl() async throws {
+        let controller = try await makeReadyController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        controller.selectManual()
+        try await waitUntil { controller.activeMode == .manual }
+        let id = CoolingPresetID.builtIn(.quiet)
+        var curve = controller.curve(for: id)
+        curve.sensor = .ssd
+        controller.updateCurve(curve, for: id)
+        XCTAssertNil(controller.outputPercent(for: id))
+        controller.selectPreset(id)
+        XCTAssertEqual(controller.mode, .manual)
+        XCTAssertNotNil(controller.lastError)
+        XCTAssertEqual(helper.writes.count, 1)
+        let restored = makeController()
+        XCTAssertEqual(restored.curve(for: id).sensor, .ssd)
+        restored.resetToFactory(id)
+        XCTAssertEqual(restored.curve(for: id).sensor, .maxChip)
+    }
+
     // MARK: - 读数不全
 
     /// 第一次采样少了一只风扇：等完整读数再下发，不算失败、不放弃选择。
@@ -165,13 +340,298 @@ final class FanControllerTests: XCTestCase {
 
         helper.queueWrites(FakeFailure.smc)
         controller.handlePowerEvent(.didWake(.full))
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
         try await waitUntil(timeout: 10) { controller.activeMode == .preset(.builtIn(.balanced)) }
         XCTAssertEqual(controller.mode, .preset(.builtIn(.balanced)))
         XCTAssertEqual(helper.writes.count, 3)
         XCTAssertNil(controller.lastError)
     }
 
+    func testUnchangedCurveDoesNotRewriteOrSave() async throws {
+        let controller = try await makeReadyController()
+        let id = CoolingPresetID.builtIn(.balanced)
+        try await engage(controller, id)
+        let writes = helper.writes
+        controller.updateCurve(controller.curve(for: id), for: id)
+        await settle()
+        XCTAssertEqual(helper.writes, writes)
+        XCTAssertNil(defaults.data(forKey: FanPreferenceKey.builtInCurves))
+    }
+
+    func testWakeRequiresFreshTemperature() async throws {
+        let controller = try await makeReadyController()
+        try await engage(controller, .builtIn(.strong))
+        let old = snapshot(fans: [fan(0), fan(1)], celsius: 35)
+        let writes = helper.writes.count
+        controller.handlePowerEvent(.willSleep)
+        controller.handlePowerEvent(.didWake(.full))
+        controller.update(with: old)
+        try await Task.sleep(for: .milliseconds(2200))
+        XCTAssertEqual(helper.writes.count, writes)
+        controller.update(with: snapshot(fans: [fan(0), fan(1)], celsius: 85))
+        try await waitUntil { helper.writes.count > writes }
+        XCTAssertEqual(helper.writes.last?[0], Float(Self.maximumRPM))
+    }
+
+    func testMissingTemperatureUsesElapsedTimeAtFiveSecondIntervals() async throws {
+        var now = ProcessInfo.processInfo.systemUptime
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, .builtIn(.balanced))
+        var missing = snapshot(fans: [fan(0, manual: true), fan(1, manual: true)])
+        missing.power.cpuTemperatureCelsius = nil
+        missing.power.gpuTemperatureCelsius = nil
+        for _ in 1...6 {
+            XCTAssertEqual(controller.mode, .preset(.builtIn(.balanced)))
+            now += 5
+            controller.update(with: missing)
+        }
+        XCTAssertEqual(controller.mode, .automatic)
+        try await waitUntil { helper.restores == 1 }
+    }
+
+    func testPausedManualDurationChangeUsesNewSetting() async throws {
+        let controller = try await makeReadyController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        controller.selectManual()
+        try await waitUntil { controller.handBackDeadline != nil }
+        service.status = .requiresApproval
+        controller.refreshServiceStatus()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        XCTAssertNil(controller.handBackDeadline)
+        controller.automaticRestoreDuration = .fifteenMinutes
+        service.status = .enabled
+        controller.refreshServiceStatus()
+        try await waitUntil { controller.handBackDeadline != nil }
+        XCTAssertEqual(try XCTUnwrap(controller.handBackDeadline).timeIntervalSinceNow, 900, accuracy: 1)
+    }
+
+    func testModeNamesAreReservedInBothLanguages() throws {
+        let controller = makeController()
+        let id = try XCTUnwrap(controller.createPreset())
+        for name in ["Auto", " manual ", "自动", "手动", "Balanced", "均衡"] {
+            XCTAssertNotNil(controller.renamePreset(id, to: name))
+        }
+        XCTAssertNil(controller.renamePreset(id, to: "夜间"))
+    }
+
+    func testExistingCustomModeNameIsDisambiguatedWithoutChangingStorage() throws {
+        let old = CustomCoolingPreset(name: "Auto", curve: BuiltInCoolingPreset.balanced.factoryCurve)
+        CustomCoolingPresetStore.save([old], defaults: defaults)
+        let controller = makeController()
+        let preset = try XCTUnwrap(controller.presets.first { !$0.isBuiltIn })
+        XCTAssertNotEqual(preset.modeTitle, "Auto")
+        XCTAssertEqual(preset.title, "Auto")
+        XCTAssertEqual(CustomCoolingPresetStore.load(defaults: defaults).first?.name, "Auto")
+    }
+
+    func testCachedTemperatureDoesNotExtendDeadlineWhileWriteIsPending() async throws {
+        var now = ProcessInfo.processInfo.systemUptime
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        let gate = Gate()
+        defer { gate.open() }
+        helper.writeGate = gate
+        var sample = snapshot(fans: [fan(0), fan(1)])
+        controller.update(with: sample)
+        controller.selectPreset(.builtIn(.balanced))
+        try await waitUntil { helper.writes.count == 1 }
+        sample.didSampleChip = false
+        now += 29
+        controller.update(with: sample)
+        XCTAssertEqual(controller.mode, .preset(.builtIn(.balanced)))
+        now += 1
+        controller.update(with: sample)
+        XCTAssertEqual(controller.mode, .automatic)
+        try await waitUntil { helper.restores == 1 }
+    }
+
+    // MARK: - 写入失败与接管丢失
+
+    func testUserWriteFailureHandsBackWithoutRetry() async throws {
+        let controller = try await makeReadyController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        helper.queueWrites(FakeFailure.smc)
+        controller.selectManual()
+        try await waitUntil { helper.restores == 1 && !controller.isApplying }
+        XCTAssertEqual(controller.mode, .automatic)
+        XCTAssertFalse(controller.isControlling)
+        XCTAssertEqual(helper.writes.count, 1)
+        XCTAssertTrue(controller.lastError?.contains("F0Tg") == true)
+        XCTAssertNil(controller.handBackDeadline)
+        XCTAssertFalse(defaults.bool(forKey: "fan.mayHoldFans"))
+    }
+
+    func testPeriodicWriteRetriesAreBoundedAndCannotRunEarly() async throws {
+        var now = 100.0
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, .builtIn(.strong))
+        helper.queueWrites(FakeFailure.smc, FakeFailure.smc, FakeFailure.smc, FakeFailure.smc, FakeFailure.smc)
+        let hot = snapshot(fans: [fan(0, manual: true), fan(1, manual: true)], celsius: 95)
+        for attempt in 1...5 {
+            now += 1
+            controller.update(with: hot)
+            XCTAssertFalse(controller.isApplying)
+            now += 1
+            controller.update(with: hot)
+            try await waitUntil { helper.writes.count == attempt + 1 && !controller.isApplying }
+            XCTAssertEqual(helper.restores, attempt == 5 ? 1 : 0)
+        }
+        XCTAssertEqual(controller.mode, .automatic)
+        XCTAssertNotNil(controller.lastError)
+    }
+
+    func testLockoutBacksOffAndResumesOriginalManualSpeed() async throws {
+        let first = Gate()
+        let second = Gate()
+        defer { first.open(); second.open() }
+        var delays: [TimeInterval] = []
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, sleep: { delay in
+            delays.append(delay)
+            if delays.count == 1 { await first.wait() } else { await second.wait() }
+        })
+        try await waitUntil { controller.serviceState == .ready }
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        controller.automaticRestoreDuration = .never
+        controller.setManualPercent(75)
+        helper.queueWrites(FakeFailure.lockout, FakeFailure.lockout, nil)
+        controller.selectManual()
+        try await waitUntil { helper.restores == 1 && !controller.isApplying && delays.count == 1 }
+        XCTAssertEqual(controller.mode, .automatic)
+        XCTAssertNotNil(controller.lastError)
+        first.open()
+        try await waitUntil { helper.restores == 2 && !controller.isApplying && delays.count == 2 }
+        XCTAssertEqual(delays, [30, 60])
+        second.open()
+        try await waitUntil { controller.activeMode == .manual }
+        XCTAssertEqual(helper.writes, Array(repeating: [0: 4050, 1: 4050], count: 3))
+        XCTAssertNil(controller.lastError)
+    }
+
+    func testSupersededWriteFailureCannotCancelNewSpeed() async throws {
+        let controller = try await makeReadyController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        let gate = Gate()
+        defer { gate.open() }
+        helper.writeGate = gate
+        helper.queueWrites(FakeFailure.smc, nil)
+        controller.selectManual()
+        try await waitUntil { helper.writes.count == 1 }
+        controller.setManualPercent(75)
+        controller.setManualPercent(100)
+        gate.open()
+        try await waitUntil { controller.activeMode == .manual && !controller.isApplying }
+        XCTAssertEqual(helper.writes, [[0: 3100, 1: 3100], [0: 5000, 1: 5000]])
+        XCTAssertNil(controller.lastError)
+        XCTAssertEqual(helper.restores, 0)
+    }
+
+    func testDriftWaitsForGracePeriodAndStopsAfterThreeRepairs() async throws {
+        var now = 100.0
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        let released = snapshot(fans: [fan(0), fan(1, manual: true)])
+        controller.update(with: released)
+        controller.selectManual()
+        try await waitUntil { controller.activeMode == .manual }
+        now += 4
+        controller.update(with: released)
+        XCTAssertFalse(controller.isApplying)
+        now += 1
+        for count in 2...4 {
+            controller.update(with: released)
+            try await waitUntil { helper.writes.count == count && !controller.isApplying }
+            now += 5
+        }
+        controller.update(with: released)
+        try await waitUntil { helper.restores == 1 && !controller.isApplying }
+        XCTAssertEqual(helper.writes.count, 4)
+        XCTAssertEqual(controller.mode, .automatic)
+        XCTAssertNotNil(controller.lastError)
+    }
+
+    func testPersistentMissingFanWarnsBeforeTakeoverAndHandsBackAfterTakeover() async throws {
+        var now = 100.0
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        let incomplete = snapshot(fans: [fan(0)])
+        controller.update(with: incomplete)
+        controller.selectManual()
+        now += 10
+        controller.update(with: incomplete)
+        XCTAssertNotNil(controller.lastError)
+        XCTAssertTrue(helper.writes.isEmpty)
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        try await waitUntil { controller.activeMode == .manual }
+        XCTAssertNil(controller.lastError)
+        controller.update(with: incomplete)
+        now += 30
+        controller.update(with: incomplete)
+        try await waitUntil { helper.restores == 1 && !controller.isApplying }
+        XCTAssertEqual(controller.mode, .automatic)
+        XCTAssertEqual(helper.writes.count, 1)
+    }
+
     // MARK: - 交还
+
+    func testServiceOffRequiresAllModesAndClearedForceTestToConfirmHandBack() async throws {
+        let controller = try await makeReadyController()
+        try await engage(controller, .builtIn(.balanced))
+        service.status = .notRegistered
+        controller.selectAutomatic()
+        XCTAssertTrue(controller.isControlling)
+        XCTAssertNotNil(controller.lastError)
+        for sample in [
+            snapshot(fans: [fan(0)]),
+            snapshot(fans: [fan(0), fan(1, manual: nil)]),
+            snapshot(fans: [fan(0), fan(1)], forceTest: true),
+            snapshot(fans: [fan(0), fan(1)], forceTest: nil),
+        ] {
+            controller.update(with: sample)
+            XCTAssertTrue(controller.isControlling)
+        }
+        controller.update(with: snapshot(fans: [fan(0), fan(1)], forceTest: false))
+        XCTAssertFalse(controller.isControlling)
+        XCTAssertNil(controller.lastError)
+        XCTAssertEqual(helper.restores, 0)
+    }
+
+    func testExhaustedHandBackRetriesWaitForExplicitAutomatic() async throws {
+        var now = 100.0
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, .builtIn(.quiet))
+        let held = snapshot(fans: [fan(0, manual: true), fan(1, manual: true)], forceTest: true)
+        let failure = FakeFailure.handBackRefused
+        helper.queueRestores(failure, failure, failure, failure, failure)
+        controller.selectAutomatic()
+        for attempt in 1...5 {
+            try await waitUntil { helper.restores == attempt && !controller.isApplying }
+            now += 5
+            controller.update(with: held)
+        }
+        XCTAssertFalse(controller.isApplying)
+        XCTAssertTrue(controller.isControlling)
+        XCTAssertNotNil(controller.lastError)
+        controller.selectAutomatic()
+        try await waitUntil { !controller.isControlling }
+        XCTAssertEqual(helper.restores, 6)
+        XCTAssertNil(controller.lastError)
+    }
+
+    func testShutdownDoesNotBlockOrClearOwnershipAfterFailedRestore() async throws {
+        let controller = try await makeReadyController()
+        try await engage(controller, .builtIn(.strong))
+        helper.queueRestores(FakeFailure.handBackRefused)
+        var shouldQuit: Bool?
+        controller.handBackBeforeQuit(isSystemShutdown: true) { shouldQuit = $0 }
+        try await waitUntil { shouldQuit != nil }
+        XCTAssertEqual(shouldQuit, true)
+        controller.handBackForQuit()
+        XCTAssertEqual(helper.restores, 1)
+        XCTAssertTrue(defaults.bool(forKey: "fan.mayHoldFans"))
+    }
 
     /// 写入还卡在解锁时点「自动」：交还马上发出去，不等写入做完。
     func testHandBackPreemptsWriteStillUnlocking() async throws {
@@ -194,9 +654,11 @@ final class FanControllerTests: XCTestCase {
         XCTAssertNil(controller.lastError)
     }
 
-    /// 交还失败：提示并按仍在 Fanito 手里显示；几秒后重试成功，提示撤掉。
+    /// 交还失败时仍按接管中显示，退避结束再重试。
     func testFailedHandBackRetriesAndClearsNotice() async throws {
-        let controller = try await makeReadyController()
+        var now = 100.0
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
         controller.update(with: snapshot(fans: [fan(0), fan(1)]))
         controller.selectManual()
         try await waitUntil { controller.activeMode == .manual }
@@ -207,7 +669,13 @@ final class FanControllerTests: XCTestCase {
         XCTAssertNotNil(controller.lastError)
         XCTAssertTrue(controller.isControlling)
 
-        try await waitUntil(timeout: 10) { helper.restores == 2 && !controller.isApplying }
+        let sample = snapshot(fans: [fan(0, manual: true), fan(1, manual: true)])
+        now += 4
+        controller.update(with: sample)
+        XCTAssertFalse(controller.isApplying)
+        now += 1
+        controller.update(with: sample)
+        try await waitUntil { helper.restores == 2 && !controller.isApplying }
         XCTAssertNil(controller.lastError)
         XCTAssertFalse(controller.isControlling)
     }
@@ -270,7 +738,7 @@ final class FanControllerTests: XCTestCase {
     // MARK: - 工具
 
     private static let minimumRPM = 1200.0
-    private static let maximumRPM = 5000.0
+    nonisolated private static let maximumRPM = 5000.0
 
     private func makeController() -> FanController {
         FanController(helper: helper, serviceManager: service, defaults: defaults)

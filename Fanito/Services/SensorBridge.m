@@ -35,50 +35,50 @@ typedef struct {
     CFIndex gpuCount;
 } FanitoHIDTemperatureCache;
 
-static const FanitoHIDTemperatureCache *FanitoGetHIDTemperatureCache(void) {
-    static FanitoHIDTemperatureCache cache;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSDictionary *matching = @{
-            @"PrimaryUsagePage": @(0xff00),
-            @"PrimaryUsage": @(0x0005),
-        };
-        cache.client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
-        if (cache.client == NULL) {
-            return;
-        }
-        IOHIDEventSystemClientSetMatching(cache.client, (__bridge CFDictionaryRef)matching);
-        cache.services = IOHIDEventSystemClientCopyServices(cache.client);
-        if (cache.services == NULL) {
-            CFRelease(cache.client);
-            cache.client = NULL;
-            return;
-        }
+static void FanitoReleaseHIDTemperatureCache(FanitoHIDTemperatureCache cache) {
+    free(cache.cpuServices);
+    free(cache.gpuServices);
+    if (cache.services) CFRelease(cache.services);
+    if (cache.client) CFRelease(cache.client);
+}
 
-        CFIndex total = CFArrayGetCount(cache.services);
-        IOHIDServiceClientRef *cpuList = total > 0 ? calloc((size_t)total, sizeof(IOHIDServiceClientRef)) : NULL;
-        IOHIDServiceClientRef *gpuList = total > 0 ? calloc((size_t)total, sizeof(IOHIDServiceClientRef)) : NULL;
-        CFIndex cpuCount = 0;
-        CFIndex gpuCount = 0;
+static FanitoHIDTemperatureCache FanitoCreateHIDTemperatureCache(void) {
+    FanitoHIDTemperatureCache cache = {0};
+    NSDictionary *matching = @{
+        @"PrimaryUsagePage": @(0xff00),
+        @"PrimaryUsage": @(0x0005),
+    };
+    cache.client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    if (cache.client == NULL) {
+        return cache;
+    }
+    IOHIDEventSystemClientSetMatching(cache.client, (__bridge CFDictionaryRef)matching);
+    cache.services = IOHIDEventSystemClientCopyServices(cache.client);
+    if (cache.services == NULL) return cache;
 
-        for (CFIndex index = 0; index < total; index++) {
-            IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(cache.services, index);
-            CFTypeRef property = IOHIDServiceClientCopyProperty(service, CFSTR("Product"));
-            NSString *name = property == NULL ? nil : CFBridgingRelease(property);
-            if ([name isKindOfClass:NSString.class]) {
-                if (([name hasPrefix:@"pACC MTR Temp"] || [name hasPrefix:@"eACC MTR Temp"]) && cpuList != NULL) {
-                    cpuList[cpuCount++] = service;
-                } else if ([name hasPrefix:@"GPU MTR Temp"] && gpuList != NULL) {
-                    gpuList[gpuCount++] = service;
-                }
+    CFIndex total = CFArrayGetCount(cache.services);
+    IOHIDServiceClientRef *cpuList = total > 0 ? calloc((size_t)total, sizeof(IOHIDServiceClientRef)) : NULL;
+    IOHIDServiceClientRef *gpuList = total > 0 ? calloc((size_t)total, sizeof(IOHIDServiceClientRef)) : NULL;
+    CFIndex cpuCount = 0;
+    CFIndex gpuCount = 0;
+
+    for (CFIndex index = 0; index < total; index++) {
+        IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(cache.services, index);
+        CFTypeRef property = IOHIDServiceClientCopyProperty(service, CFSTR("Product"));
+        NSString *name = property == NULL ? nil : CFBridgingRelease(property);
+        if ([name isKindOfClass:NSString.class]) {
+            if (([name hasPrefix:@"pACC MTR Temp"] || [name hasPrefix:@"eACC MTR Temp"]) && cpuList != NULL) {
+                cpuList[cpuCount++] = service;
+            } else if ([name hasPrefix:@"GPU MTR Temp"] && gpuList != NULL) {
+                gpuList[gpuCount++] = service;
             }
         }
-        cache.cpuServices = cpuList;
-        cache.cpuCount = cpuCount;
-        cache.gpuServices = gpuList;
-        cache.gpuCount = gpuCount;
-    });
-    return &cache;
+    }
+    cache.cpuServices = cpuList;
+    cache.cpuCount = cpuCount;
+    cache.gpuServices = gpuList;
+    cache.gpuCount = gpuCount;
+    return cache;
 }
 
 static double FanitoAverageHIDTemperature(IOHIDServiceClientRef *services, CFIndex count) {
@@ -104,13 +104,39 @@ static double FanitoAverageHIDTemperature(IOHIDServiceClientRef *services, CFInd
 }
 
 void FanitoAppleSiliconChipTemperatures(double *outCPUCelsius, double *outGPUCelsius) {
-    const FanitoHIDTemperatureCache *cache = FanitoGetHIDTemperatureCache();
-    if (outCPUCelsius != NULL) {
-        *outCPUCelsius = FanitoAverageHIDTemperature(cache->cpuServices, cache->cpuCount);
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static FanitoHIDTemperatureCache cache;
+    static NSTimeInterval nextProbe;
+    static BOOL hadCPU, hadGPU;
+
+    // 服务指针由 services 数组持有，重建和读取期间不能并发释放。
+    os_unfair_lock_lock(&lock);
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (now >= nextProbe) {
+        FanitoHIDTemperatureCache fresh = FanitoCreateHIDTemperatureCache();
+        if (fresh.cpuCount || fresh.gpuCount) {
+            FanitoReleaseHIDTemperatureCache(cache);
+            cache = fresh;
+            hadCPU |= cache.cpuCount > 0;
+            hadGPU |= cache.gpuCount > 0;
+            nextProbe = hadCPU && hadGPU ? INFINITY : now + 60;
+        } else {
+            // 部分机型只有 SMC 温度键；空匹配低频复查，连接失败则尽快重试。
+            nextProbe = now + (fresh.services && !cache.services ? 60 : 2);
+            FanitoReleaseHIDTemperatureCache(fresh);
+        }
     }
-    if (outGPUCelsius != NULL) {
-        *outGPUCelsius = FanitoAverageHIDTemperature(cache->gpuServices, cache->gpuCount);
+
+    double cpu = FanitoAverageHIDTemperature(cache.cpuServices, cache.cpuCount);
+    double gpu = FanitoAverageHIDTemperature(cache.gpuServices, cache.gpuCount);
+    // 唤醒后服务可能分批出现，曾经读到过的组消失也要尽快重查。
+    if ((hadCPU && isnan(cpu)) || (hadGPU && isnan(gpu))) {
+        nextProbe = fmin(nextProbe, now + 2);
     }
+    os_unfair_lock_unlock(&lock);
+
+    if (outCPUCelsius) *outCPUCelsius = cpu;
+    if (outGPUCelsius) *outGPUCelsius = gpu;
 }
 
 static IONVMeSMARTInterface **FanitoCreateNVMeSMARTInterface(io_service_t service) {

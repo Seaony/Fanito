@@ -30,14 +30,13 @@ struct FanitoApp: App {
                     }
                 )
         } label: {
-            // 菜单栏和风扇控制每次采样都要跟着走，面板关着也一样
+            // 菜单栏每次完整采样都要跟着走，面板关着也一样
             MenuBarStatusLabel(monitor: monitor, feed: monitor.feed)
-                .onReceive(monitor.feed.$snapshot) { fanController.update(with: $0) }
                 .onReceive(monitor.$showsLiveData) { fanController.setShowsLiveData($0) }
         }
         .menuBarExtraStyle(.window)
         Settings {
-            SettingsView()
+            SettingsView(onLiveDataChange: monitor.setSettingsNeedsLiveData)
                 .environmentObject(monitor)
                 .environmentObject(updates)
                 .environmentObject(fanController)

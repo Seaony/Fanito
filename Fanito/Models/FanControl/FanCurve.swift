@@ -158,9 +158,7 @@ struct FanCurveProfile: Codable, Equatable, Sendable {
 
     /// 某个温度对应的转速百分比（0…100）。
     func percent(at celsius: Double) -> Double {
-        TemperatureFanCurve(points: points.map {
-            TemperatureFanCurve.Point(celsius: $0.celsius, percent: $0.percent)
-        }).percent(at: celsius)
+        TemperatureFanCurve(points: points).percent(at: celsius)
     }
 
     /// 把温度、百分比夹到允许范围，按温度排序，保证点数在 2…8 且温度严格递增。
@@ -213,12 +211,13 @@ struct FanCurveProfile: Codable, Equatable, Sendable {
 
 /// 单调三次样条：温度 → 转速百分比。
 struct TemperatureFanCurve {
-    struct Point {
-        let celsius: Double
-        let percent: Double
-    }
+    private let points: [FanCurvePoint]
+    private let slopes: [Double]
 
-    let points: [Point]
+    init(points: [FanCurvePoint]) {
+        self.points = points
+        slopes = Self.monotoneSlopes(points)
+    }
 
     func percent(at celsius: Double) -> Double {
         guard let first = points.first, let last = points.last else { return FanCurveProfile.maximumPercent }
@@ -226,17 +225,13 @@ struct TemperatureFanCurve {
         if celsius <= first.celsius { return first.percent }
         if celsius >= last.celsius { return last.percent }
 
-        let xs = points.map(\.celsius)
-        let ys = points.map(\.percent)
-        let slopes = Self.monotoneSlopes(x: xs, y: ys)
-
         for index in 0..<(points.count - 1) {
-            let x0 = xs[index]
-            let x1 = xs[index + 1]
+            let x0 = points[index].celsius
+            let x1 = points[index + 1].celsius
             if celsius > x1 { continue }
 
             let h = x1 - x0
-            guard h > 0 else { return ys[index + 1] }
+            guard h > 0 else { return points[index + 1].percent }
             let t = (celsius - x0) / h
             let t2 = t * t
             let t3 = t2 * t
@@ -244,23 +239,23 @@ struct TemperatureFanCurve {
             let h10 = t3 - 2 * t2 + t
             let h01 = -2 * t3 + 3 * t2
             let h11 = t3 - t2
-            let value = h00 * ys[index]
+            let value = h00 * points[index].percent
                 + h10 * h * slopes[index]
-                + h01 * ys[index + 1]
+                + h01 * points[index + 1].percent
                 + h11 * h * slopes[index + 1]
             return min(max(value, FanCurveProfile.minimumPercent), FanCurveProfile.maximumPercent)
         }
         return last.percent
     }
 
-    private static func monotoneSlopes(x: [Double], y: [Double]) -> [Double] {
-        let n = x.count
+    private static func monotoneSlopes(_ points: [FanCurvePoint]) -> [Double] {
+        let n = points.count
         guard n >= 2 else { return Array(repeating: 0, count: max(n, 0)) }
 
         var delta = [Double](repeating: 0, count: n - 1)
         for i in 0..<(n - 1) {
-            let h = x[i + 1] - x[i]
-            delta[i] = h > 0 ? (y[i + 1] - y[i]) / h : 0
+            let h = points[i + 1].celsius - points[i].celsius
+            delta[i] = h > 0 ? (points[i + 1].percent - points[i].percent) / h : 0
         }
 
         var m = [Double](repeating: 0, count: n)

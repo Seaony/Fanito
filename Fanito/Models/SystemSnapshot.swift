@@ -390,6 +390,11 @@ struct HostDetails: Sendable {
 
 struct SystemSnapshot: Sendable {
     var date = Date()
+    /// 采样开始的单调时间。缓存值可供显示，不能当作新的读数确认告警或延长温控期限。
+    var sampledAt = ProcessInfo.processInfo.systemUptime
+    var didSampleChip = true
+    var didSampleSSD = true
+    var didSampleVolume = true
     var host = HostDetails()
     var cpu = CPUUsage()
     var memory = MemoryUsage()

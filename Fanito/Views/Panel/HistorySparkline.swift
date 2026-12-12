@@ -140,15 +140,20 @@ private struct HistorySlide: ViewModifier {
     let step: CGFloat
     let isActive: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var completedSample: Date?
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if isActive, !reduceMotion, step > 0, dates.count >= 2, let latest = dates.last {
             // 滑完一格的时长取最近两次采样的间隔，和实际采样节奏一致
             let interval = min(max(latest.timeIntervalSince(dates[dates.count - 2]), 0.2), 3)
-            TimelineView(.animation) { context in
+            // 滑完后停帧，下一次采样的时间戳变化时自动继续。
+            TimelineView(.animation(paused: completedSample == latest)) { context in
                 let progress = min(1, max(0, context.date.timeIntervalSince(latest) / interval))
                 content.offset(x: step * (1 - progress))
+                    .onChange(of: progress == 1 ? latest : nil, initial: true) { _, finished in
+                        if let finished { completedSample = finished }
+                    }
             }
             // 左右裁在图内，上下多留一点给悬停的圆点
             .mask { Rectangle().padding(.vertical, -8) }

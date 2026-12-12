@@ -252,6 +252,56 @@ final class PerformanceOptimizationTests: XCTestCase {
         XCTAssertEqual(s4.network.downloadBytesPerSecond, Double(oneMB), accuracy: 1.0)
     }
 
+    func testLostBatteryHandleClearsStalePowerAndRematches() async {
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let fail = OSAllocatedUnfairLock(initialState: false)
+        let sampler = SystemSampler(probes: .init(
+            matchBatteryService: { attempts.withLock { $0 += 1; return UInt32($0) } },
+            readBatteryTelemetry: { service in
+                guard !fail.withLock({ $0 }) else { return nil }
+                return PowerUsage(voltageVolts: 12, currentAmps: service == 1 ? -2 : 1.5)
+            }
+        ))
+        let discharging = await sampler.sample(forceSlowMetrics: true)
+        XCTAssertEqual(discharging.power.batteryWatts, -24)
+        fail.withLock { $0 = true }
+        let lost = await sampler.sample(forceSlowMetrics: true)
+        XCTAssertNil(lost.power.batteryWatts)
+        fail.withLock { $0 = false }
+        let charged = await sampler.sample(forceSlowMetrics: true)
+        XCTAssertEqual(charged.power.batteryWatts, 18)
+        XCTAssertEqual(attempts.withLock { $0 }, 2)
+    }
+
+    func testControlOnlySampleDoesNotAdvanceNetworkOrGPUAndWakeRefreshesStorage() async {
+        let time = OSAllocatedUnfairLock(initialState: 0.0)
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let sampler = SystemSampler(probes: .init(
+            now: { Date(timeIntervalSinceReferenceDate: time.withLock { $0 }) },
+            createDynamicStore: { NSObject() }, readPrimaryInterfaceName: { _ in "en0" },
+            resolveInterfaceIndex: { _ in 1 },
+            readInterfaceBytes: { _ in (time.withLock { $0 } < 5 ? 1000 : 6000, 0) },
+            matchGPUServices: { [1] },
+            readGPUUtilization: { _ in reads.withLock { $0 += 1 }; return 25 }
+        ))
+        let first = await sampler.sample()
+        XCTAssertTrue(first.didSampleVolume && first.didSampleChip && first.didSampleSSD)
+        time.withLock { $0 = 2 }
+        let control = await sampler.sample(livePower: true, controlOnly: true)
+        XCTAssertTrue(control.didSampleChip)
+        XCTAssertFalse(control.didSampleVolume || control.didSampleSSD)
+        XCTAssertEqual(reads.withLock { $0 }, 1)
+        time.withLock { $0 = 5 }
+        let regular = await sampler.sample(recheckVolume: true)
+        XCTAssertEqual(regular.network.downloadBytesPerSecond, 1000, accuracy: 0.01)
+        XCTAssertTrue(regular.didSampleVolume)
+        XCTAssertFalse(regular.didSampleSSD)
+        XCTAssertEqual(reads.withLock { $0 }, 2)
+        time.withLock { $0 = 6 }
+        let wake = await sampler.sample(forceSlowMetrics: true, afterWake: true)
+        XCTAssertTrue(wake.didSampleSSD && wake.didSampleChip && wake.didSampleVolume)
+    }
+
     func testSystemSamplerDataIntegrity() async throws {
         let sampler = SystemSampler()
         await sampler.setPanelVisible(true)

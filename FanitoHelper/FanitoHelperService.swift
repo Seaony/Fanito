@@ -8,7 +8,7 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
     private let listener = NSXPCListener(machServiceName: FanitoService.helperBundleID)
     /// 所有 SMC 操作都在这一个串行队列上，连接重建时不会有并发调用。
     private let hardwareQueue = DispatchQueue(label: "\(FanitoService.helperBundleID).hardware")
-    private let makeDriver: () throws -> FanHardwareDriver
+    private let makeDriver: (UnlockAbort) throws -> FanHardwareDriver
     private var driver: FanHardwareDriver?
     /// 睡眠前、或有交还请求在排队时置位，正在进行的 Ftst 解锁轮询看到后立刻放弃，交还不用干等。
     private let unlockAbort = UnlockAbort()
@@ -17,19 +17,16 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
     private var controllingConnections: Set<ObjectIdentifier> = []
     /// 从真正的系统睡眠（`CPU` 能力位清掉）到唤醒之间为 true。
     private var isSystemSleeping = false
-    /// 任何接管风扇的写入开始后置位，成功交还后清掉，
-    /// 这样 DarkWake 之后反复睡眠不会无谓地碰 SMC。
-    private var needsAutomaticRestore = false
+    private var isShuttingDown = false
     private let launchBuild: String
 
     init(
-        makeDriver: (() throws -> FanHardwareDriver)? = nil,
+        makeDriver: @escaping (UnlockAbort) throws -> FanHardwareDriver = { try FanHardwareDriver(abort: $0) },
         launchBuild: String = HelperLaunchBuild.read(
             executableURL: Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
         )
     ) {
-        let abort = unlockAbort
-        self.makeDriver = makeDriver ?? { try FanHardwareDriver(abort: abort) }
+        self.makeDriver = makeDriver
         self.launchBuild = HelperLaunchBuild.sanitized(launchBuild)
         super.init()
         listener.delegate = self
@@ -42,16 +39,18 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
 
     /// 收到 SIGTERM / SIGINT 时先交还风扇再退出。
     func restoreForShutdown() {
+        // 先打断硬件队列上正在等待的解锁。唤醒事件不能撤销退出请求。
+        unlockAbort.beginHandBack()
+        defer { unlockAbort.endHandBack() }
         hardwareQueue.sync {
+            isShuttingDown = true
+            defer { driver = nil }
+            guard let driver, driver.needsAutomaticRestore else { return }
             do {
-                if let driver {
-                    try driver.restoreAutomatic()
-                    needsAutomaticRestore = false
-                }
+                try driver.restoreAutomatic()
             } catch {
                 Self.log.error("Restore on shutdown failed: \(error.localizedDescription, privacy: .public)")
             }
-            driver = nil
         }
     }
 
@@ -64,11 +63,10 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
         hardwareQueue.sync {
             isSystemSleeping = true
             // 不会为了睡觉而去打开 SMC；风扇没被接管或已交还时也不重复写。
-            guard let driver, needsAutomaticRestore else { return }
+            guard let driver, driver.needsAutomaticRestore else { return }
             Self.log.notice("System will sleep; restoring automatic fan control")
             do {
                 try driver.restoreAutomatic()
-                needsAutomaticRestore = false
             } catch {
                 Self.log.error("Restore before sleep failed: \(error.localizedDescription, privacy: .public)")
             }
@@ -106,11 +104,10 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
             // 取不到调用方连接时登记的是服务自己，这种情况下任何连接断开都交还，宁可多交还
             let wasController = self.controllingConnections.remove(identity) != nil
                 || self.controllingConnections.contains(ObjectIdentifier(self))
-            guard wasController, let driver = self.driver else { return }
+            guard wasController, let driver = self.driver, driver.needsAutomaticRestore else { return }
             Self.log.notice("A controlling client disconnected; restoring automatic fan control")
             do {
                 try driver.restoreAutomatic()
-                self.needsAutomaticRestore = false
                 self.controllingConnections.removeAll()
             } catch {
                 Self.log.error("Restore after disconnect failed: \(error.localizedDescription, privacy: .public)")
@@ -171,8 +168,11 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
         hardwareQueue.async {
             onStart?()
             let start = Date()
-            // 交还永远允许；接管要等 Mac 醒着。
-            if self.isSystemSleeping, takesControl {
+            guard !self.isShuttingDown else {
+                reply(false, "The fan control service is shutting down")
+                return
+            }
+            if takesControl, self.isSystemSleeping || self.unlockAbort.isSet {
                 reply(false, HelperControlFailure(
                     code: .systemSleeping,
                     message: "The Mac is going to sleep; macOS has the fans"
@@ -182,12 +182,10 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
             do {
                 let driver = try self.connectedDriver()
                 if takesControl {
-                    self.needsAutomaticRestore = true
                     self.controllingConnections.insert(caller ?? ObjectIdentifier(self))
                 }
                 try body(driver)
                 if !takesControl {
-                    self.needsAutomaticRestore = false
                     self.controllingConnections.removeAll()
                 }
                 let elapsed = Date().timeIntervalSince(start)
@@ -196,7 +194,6 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
             } catch {
                 if !takesControl {
                     // 交还没成功，风扇可能还在手动：这个连接断开时（比如 App 退出）再交还一次，睡眠前也要交还
-                    self.needsAutomaticRestore = true
                     self.controllingConnections.insert(caller ?? ObjectIdentifier(self))
                 }
                 let elapsed = Date().timeIntervalSince(start)
@@ -218,7 +215,7 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
 
     private func connectedDriver() throws -> FanHardwareDriver {
         if let driver { return driver }
-        let newDriver = try makeDriver()
+        let newDriver = try makeDriver(unlockAbort)
         driver = newDriver
         return newDriver
     }

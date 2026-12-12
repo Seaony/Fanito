@@ -262,6 +262,7 @@
 "Names can be up to %d characters" = "名称最多 %d 个字符";
 "A preset named “%@” already exists" = "已有名为“%@”的预设";
 "Custom %d" = "自定义 %d";
+"Custom · %@" = "自定义 · %@";
 "30 minutes" = "30 分钟";
 "1 hour" = "1 小时";
 "Never" = "不自动交还";

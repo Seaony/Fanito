@@ -8,11 +8,13 @@ enum BuiltInCoolingPreset: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    var title: String {
+    var title: String { FanitoLocalization.string(titleKey) }
+
+    var titleKey: String {
         switch self {
-        case .quiet: FanitoLocalization.string("Quiet")
-        case .balanced: FanitoLocalization.string("Balanced")
-        case .strong: FanitoLocalization.string("Strong Cooling")
+        case .quiet: "Quiet"
+        case .balanced: "Balanced"
+        case .strong: "Strong Cooling"
         }
     }
 
@@ -20,13 +22,19 @@ enum BuiltInCoolingPreset: String, CaseIterable, Identifiable, Sendable {
     /// 控制点的 ID 按「预设 + 序号」确定，每次读到的都一样，
     /// 图表选中的点和提交编辑时的点才对得上。
     var factoryCurve: FanCurveProfile {
-        let table: [(celsius: Double, percent: Double)] = switch self {
-        case .quiet: [(40, 0), (60, 15), (75, 35), (90, 60)]
-        case .balanced: [(40, 0), (55, 18), (70, 45), (85, 85), (95, 85)]
-        case .strong: [(35, 10), (50, 35), (65, 70), (78, 100)]
+        switch self {
+        case .quiet: Self.quietCurve
+        case .balanced: Self.balancedCurve
+        case .strong: Self.strongCurve
         }
-        let ordinal = Self.allCases.firstIndex(of: self) ?? 0
-        return FanCurveProfile(
+    }
+
+    private static let quietCurve = makeCurve(0, [(40, 0), (60, 15), (75, 35), (90, 60)])
+    private static let balancedCurve = makeCurve(1, [(40, 0), (55, 18), (70, 45), (85, 85), (95, 85)])
+    private static let strongCurve = makeCurve(2, [(35, 10), (50, 35), (65, 70), (78, 100)])
+
+    private static func makeCurve(_ ordinal: Int, _ table: [(celsius: Double, percent: Double)]) -> FanCurveProfile {
+        FanCurveProfile(
             sensor: .maxChip,
             points: table.enumerated().map { index, point in
                 FanCurvePoint(
@@ -109,6 +117,13 @@ struct FanPreset: Identifiable, Equatable {
     let title: String
     let curve: FanCurveProfile
     var isBuiltIn: Bool { id.isBuiltIn }
+
+    /// 旧预设与模式同名时只在面板中区分，重命名框仍显示原名。
+    var modeTitle: String {
+        guard !isBuiltIn, CustomPresetRules.reservedNames.contains(where: { $0.lowercased() == title.lowercased() })
+        else { return title }
+        return FanitoLocalization.format("Custom · %@", title)
+    }
     /// 是否正在运行（当前模式就是它）。
     let isRunning: Bool
 }
@@ -118,6 +133,11 @@ enum CustomPresetRules {
     /// 只能新建 1 个，面板一排放得下；1.2.0 时建的多个照样保留
     static let maximumCount = 1
     static let maximumNameLength = 16
+    static let reservedNames = AppLanguage.allCases.flatMap { language in
+        (["Auto", "Manual"] + BuiltInCoolingPreset.allCases.map(\.titleKey)).map {
+            FanitoLocalization.string($0, language: language)
+        }
+    }
 
     enum NameProblem: Equatable {
         case empty

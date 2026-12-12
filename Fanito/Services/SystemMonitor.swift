@@ -4,7 +4,7 @@ import Foundation
 import os
 import SwiftUI
 
-/// 每次采样都通知一次：菜单栏和风扇控制要一直跟着走，面板关着也一样
+/// 每次完整采样都通知菜单栏，面板关着也一样
 @MainActor
 final class SystemSampleFeed: ObservableObject {
     @Published fileprivate(set) var snapshot = SystemSnapshot()
@@ -16,6 +16,15 @@ final class PanelVisibilityState: ObservableObject {
     @Published fileprivate(set) var isPanelVisible = false
 }
 
+nonisolated protocol SystemSampling: Actor {
+    func setPanelVisible(_ isVisible: Bool)
+    func sample(
+        forceSlowMetrics: Bool, livePower: Bool, controlOnly: Bool, afterWake: Bool, recheckVolume: Bool
+    ) async -> SystemSnapshot
+}
+
+extension SystemSampler: SystemSampling {}
+
 @MainActor
 final class SystemMonitor: ObservableObject {
     /// 最新一次采样。面板和设置都关着时照常更新，但不通知界面，关着的面板就不跟着每次采样重绘
@@ -25,9 +34,16 @@ final class SystemMonitor: ObservableObject {
     let feed = SystemSampleFeed()
     let visibility = PanelVisibilityState()
 
-    private let sampler = SystemSampler()
-    private let alertMonitor = AlertMonitor()
+    private let sampler: any SystemSampling
+    private let defaults: UserDefaults
+    private let historyURL: URL?
+    private let alertMonitor: AlertMonitor
     private var timer: AnyCancellable?
+    private weak var controller: FanController?
+    private var modeSubscription: AnyCancellable?
+    private var controlTimer: AnyCancellable?
+    private var samplingControlOnly = false
+    private var pendingRegularRefresh = false
     private var refreshTask: Task<Void, Never>?
     private var samplingInterval: TimeInterval
     /// 面板开着没有：采样快慢和面板里的动画都看它
@@ -35,6 +51,7 @@ final class SystemMonitor: ObservableObject {
     /// 面板或设置开着：界面要跟着每次采样刷新
     @Published private(set) var showsLiveData = false
     private var isSettingsOpen = false
+    private var settingsNeedsLiveData = true
 
     private(set) var thermalHistory: [ThermalSample] = []
     /// 每次 thermalHistory 变更递增，图表据此跳过无意义的重算与分桶
@@ -82,11 +99,21 @@ final class SystemMonitor: ObservableObject {
     nonisolated static let thermalBucketSeconds: TimeInterval = 5
     nonisolated static let thermalRetention: TimeInterval = 60 * 60
 
-    init(samplingInterval: TimeInterval = 0.5) {
+    init(
+        samplingInterval: TimeInterval = 0.5,
+        sampler: any SystemSampling = SystemSampler(),
+        defaults: UserDefaults = .standard,
+        historyURL: URL? = SystemMonitor.thermalHistoryURL,
+        alertMonitor: AlertMonitor? = nil
+    ) {
+        self.sampler = sampler
+        self.defaults = defaults
+        self.historyURL = historyURL
+        self.alertMonitor = alertMonitor ?? AlertMonitor(defaults: defaults)
         self.samplingInterval = samplingInterval
         reloadMenuBarPreference()
         // 重启后接着画上次的温度图，缺的那段图上断开
-        thermalHistory = Self.loadThermalHistory()
+        thermalHistory = Self.loadThermalHistory(from: historyURL)
         if !thermalHistory.isEmpty { thermalRevision &+= 1 }
         lastSavedThermalRevision = thermalRevision
         refresh()
@@ -98,7 +125,7 @@ final class SystemMonitor: ObservableObject {
             MainActor.assumeIsolated { self?.saveThermalHistory(synchronous: true) }
         })
         observers.append(center.addObserver(
-            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+            forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.reloadMenuBarPreference() }
         })
@@ -109,8 +136,26 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func reloadMenuBarPreference() {
-        let menuBarValue = UserDefaults.standard.string(forKey: PreferenceKey.menuBarValue).flatMap(MenuBarValue.init)
+        let menuBarValue = defaults.string(forKey: PreferenceKey.menuBarValue).flatMap(MenuBarValue.init)
         cachedLivePower = (menuBarValue ?? .fanSpeed) != .fanSpeed
+    }
+
+    func connect(_ controller: FanController) {
+        guard self.controller !== controller else { return }
+        self.controller = controller
+        controller.onWake = { [weak self] in
+            guard let self else { return }
+            // 睡前在途的快照即使现在才返回，也不能进入告警或调速。
+            refreshTask?.cancel()
+            refreshTask = nil
+            pendingRegularRefresh = false
+            pendingForcedRefresh = false
+            alertMonitor.resetAfterSleep()
+            refresh(forceSlowMetrics: true, afterWake: true)
+        }
+        modeSubscription = controller.$mode.sink { [weak self] mode in
+            self?.updateControlTimer(mode)
+        }
     }
 
     func start() {
@@ -118,13 +163,23 @@ final class SystemMonitor: ObservableObject {
         timer = Timer.publish(every: activeInterval, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in self?.refresh() }
+        if let controller { updateControlTimer(controller.mode) }
     }
 
-    /// 面板或设置开着时都按快节奏采样：面板的图表、设置里的「现在」读数和菜单栏预览都要实时
-    private var isLive: Bool { isPanelVisible || isSettingsOpen }
+    /// 慢速档额外只采温控字段，不改变面板图表、网络或磁盘的采样间隔。
+    private func updateControlTimer(_ mode: FanController.Mode) {
+        guard case .preset = mode, activeInterval > FanCurveControlTarget.stepInterval else {
+            controlTimer = nil
+            return
+        }
+        guard controlTimer == nil else { return }
+        controlTimer = Timer.publish(every: FanCurveControlTarget.stepInterval, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in self?.refresh(controlOnly: true) }
+    }
 
-    /// The menu bar label only needs a coarse tick; the fast interval is for the
-    /// open panel's charts and the settings window.
+    private var isLive: Bool { isPanelVisible || (isSettingsOpen && settingsNeedsLiveData) }
+
     private var activeInterval: TimeInterval {
         isLive ? samplingInterval : max(samplingInterval, 2)
     }
@@ -139,11 +194,19 @@ final class SystemMonitor: ObservableObject {
         applyLiveness(opening: isVisible)
     }
 
+    func setSettingsNeedsLiveData(_ needsLiveData: Bool) {
+        guard settingsNeedsLiveData != needsLiveData else { return }
+        settingsNeedsLiveData = needsLiveData
+        guard isSettingsOpen, !isPanelVisible else { return }
+        Self.withoutAnimation { updateShowsLiveData() }
+        applyLiveness(opening: needsLiveData)
+    }
+
     func setSettingsOpen(_ isOpen: Bool) {
         guard isSettingsOpen != isOpen else { return }
         isSettingsOpen = isOpen
         Self.withoutAnimation { updateShowsLiveData() }
-        applyLiveness(opening: isOpen)
+        applyLiveness(opening: isOpen && settingsNeedsLiveData)
     }
 
     private func applyLiveness(opening: Bool) {
@@ -160,7 +223,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func updateShowsLiveData() {
-        let shows = isPanelVisible || isSettingsOpen
+        let shows = isLive
         if showsLiveData != shows { showsLiveData = shows }
     }
 
@@ -174,6 +237,7 @@ final class SystemMonitor: ObservableObject {
     func stop() {
         timer?.cancel()
         timer = nil
+        controlTimer = nil
         refreshTask?.cancel()
         refreshTask = nil
     }
@@ -184,30 +248,38 @@ final class SystemMonitor: ObservableObject {
         start()
     }
 
-    func refresh(forceSlowMetrics: Bool = false) {
+    func refresh(forceSlowMetrics: Bool = false, controlOnly: Bool = false, afterWake: Bool = false) {
         if refreshTask != nil {
-            // 打开面板触发的强制刷新撞上在途采样时记下标记，当前采样结束后立刻补刷一次
             if forceSlowMetrics { pendingForcedRefresh = true }
+            if samplingControlOnly && !controlOnly { pendingRegularRefresh = true }
             return
         }
-        let livePower = cachedLivePower
+        samplingControlOnly = controlOnly
+        let livePower = cachedLivePower || alertMonitor.needsTemperatureRefresh
+        let recheckVolume = !controlOnly && alertMonitor.needsVolumeRefresh
         refreshTask = Task { [weak self, sampler] in
-            let snapshot = await sampler.sample(forceSlowMetrics: forceSlowMetrics, livePower: livePower)
+            let snapshot = await sampler.sample(
+                forceSlowMetrics: forceSlowMetrics, livePower: livePower,
+                controlOnly: controlOnly, afterWake: afterWake, recheckVolume: recheckVolume
+            )
             guard !Task.isCancelled, let self else { return }
-            apply(snapshot)
+            controller?.update(with: snapshot)
+            if controlOnly {
+                alertMonitor.evaluateTemperature(snapshot, now: snapshot.sampledAt)
+            } else {
+                appendHistory(snapshot)
+                self.snapshot = snapshot
+                feed.snapshot = snapshot
+                alertMonitor.evaluate(snapshot, now: snapshot.sampledAt)
+            }
             refreshTask = nil
-            if pendingForcedRefresh {
+            if pendingForcedRefresh || pendingRegularRefresh {
+                let force = pendingForcedRefresh
+                pendingRegularRefresh = false
                 pendingForcedRefresh = false
-                refresh(forceSlowMetrics: true)
+                refresh(forceSlowMetrics: force)
             }
         }
-    }
-
-    private func apply(_ snapshot: SystemSnapshot) {
-        appendHistory(snapshot)
-        self.snapshot = snapshot
-        feed.snapshot = snapshot
-        alertMonitor.evaluate(snapshot)
     }
 
     private func appendThermalHistory(_ snapshot: SystemSnapshot) {
@@ -289,8 +361,8 @@ final class SystemMonitor: ObservableObject {
     }()
 
     /// 读回上次存的历史，只留最近 1 小时；第一次启动没有文件
-    private static func loadThermalHistory() -> [ThermalSample] {
-        guard let url = thermalHistoryURL, let data = try? Data(contentsOf: url) else { return [] }
+    private static func loadThermalHistory(from url: URL?) -> [ThermalSample] {
+        guard let url, let data = try? Data(contentsOf: url) else { return [] }
         do {
             let cutoff = Date().addingTimeInterval(-thermalRetention)
             return try JSONDecoder().decode([ThermalSample].self, from: data).filter { $0.date >= cutoff }
@@ -304,7 +376,7 @@ final class SystemMonitor: ObservableObject {
         guard thermalRevision != lastSavedThermalRevision else { return }
         thermalSavedAt = Date()
         lastSavedThermalRevision = thermalRevision
-        guard let url = Self.thermalHistoryURL else { return }
+        guard let url = historyURL else { return }
         let snapshot = thermalHistory
         if synchronous {
             Self.persistenceQueue.sync {

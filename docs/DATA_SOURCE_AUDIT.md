@@ -1,175 +1,65 @@
 # Fanito 数据源审计清单
 
-审计日期：2026-08-27
+2026-12-11 按仓库实现核对。面板、菜单栏和提醒共用 [SystemSampler](../Fanito/Services/SystemSampler.swift) 的采样结果，由 [SystemMonitor](../Fanito/Services/SystemMonitor.swift) 管理刷新和历史。快照里的各项可能采自不同时间，刷新界面时会复用尚未到期的读数。
 
-本清单记录系统数据的来源，首页和菜单栏按需展示。重复展示的数据只审计一次；菜单栏复用同一份 `SystemSnapshot`，没有另行采样。
+评级沿用原清单。A 表示公开 API，B 表示系统接口或系统头文件，C 表示私有接口或未公开的属性，D 表示根据读数计算。C 类数据可能因机型或系统版本而缺失。
 
-## 评级
+## 1. 系统区块
 
-- **A — 官方公开接口**：有平台或提供商公开文档，当前方案适合继续使用。
-- **B — 系统接口或官方工具**：来自系统头文件、系统命令或正式产品接口，但缺少高层 SDK 契约。
-- **C — 私有或未文档化接口**：系统能提供数据，但键名或格式可能随系统版本变化；没有语义相同的公开替代品。
-- **D — 推导值**：由 A/B/C 数据计算而来，准确性取决于输入与定义。
-- **E — 本地产品日志**：来自各客户端本地日志；日志格式不是公开稳定 API。
-- **F — 未公开网络接口**：可用但不属于公开开发者 API，必须允许失败并保留缓存。
+[面板](../Fanito/Views/Panel/SystemSection.swift) 提供六个可排序、可隐藏的系统区块。CPU 显示各核心当前负载，内存显示各类用量，GPU、网络和存储显示近期变化，电源区块显示电量和功率流向。
 
-## 1. 主机与系统
-
-| 数据 | 当前来源 | 评级 | 核对结论 |
+| 数据 | 来源 | 评级 | 口径与限制 |
 | --- | --- | --- | --- |
-| 电脑名称 | `SCDynamicStoreCopyComputerName` | A | 对应系统“电脑名称”，优于 DNS host name。 |
-| 机型标识 | `sysctl hw.model` | B | 返回 Apple 机型标识，如 `Mac15,8`；系统本地查询是合理方案。 |
-| 芯片名称 | `sysctl machdep.cpu.brand_string` | B | 返回处理器品牌字符串；显示层再移除重复的 `Apple` 前缀。 |
-| macOS 版本 | `ProcessInfo.operatingSystemVersionString` | A | 官方公开接口，继续使用。 |
-| Darwin 内核版本 | `uname` | B | POSIX 系统接口，继续使用。 |
-| 逻辑 CPU 数 | `ProcessInfo.processorCount` | A | 官方公开接口，继续使用。 |
-| 开机时长 | `ProcessInfo.systemUptime` | A | 官方公开接口；为单调系统运行时长。 |
-| 1/5/15 分钟负载 | `getloadavg` | B | 标准系统负载平均值，不是 CPU 百分比；现有 tooltip 应维持该解释。 |
-| 进程总数 | 成功读取的 `proc_listallpids` 结果数 | D | 是“Fanito 当前可读取的进程数”，权限受限进程可能不完整。 |
-| 内存容量 | `ProcessInfo.physicalMemory` | A | 官方公开接口。 |
-| 存储容量 | 根卷 `URLResourceValues.volumeTotalCapacity` | A | 官方公开接口。 |
-| 屏幕物理尺寸 | `CGDisplayScreenSize` 的毫米对角线换算 | A/D | 公开接口；显示器未提供物理尺寸时可能为空，不能用像素分辨率冒充英寸。 |
-| 屏幕像素分辨率 | `CGDisplayCopyDisplayMode` 的 `pixelWidth/pixelHeight` | A | 已从 `system_profiler` 私有 JSON 字段切换到 Core Graphics 公开接口。 |
-| 屏幕刷新率 | `CGDisplayMode.refreshRate` | A | 已从字符串解析切换到 Core Graphics 公开接口；系统返回 0 时显示未知。 |
+| CPU 总占用率、每核心占用率 | [host_processor_info](https://developer.apple.com/documentation/kernel/1502854-host_processor_info) 的 `PROCESSOR_CPU_LOAD_INFO` | A/D | 相邻两次采样的非空闲 tick 增量占总增量的比例。首次没有差值，显示 0。 |
+| 核心分组 | `IODeviceTree:/cpus` 的 `cluster-type`、`logical-cpu-id` | C | 用能效核 ID 划分性能核和能效核，读不到时按核心编号显示。 |
+| 内存总量、已用量 | [ProcessInfo](https://developer.apple.com/documentation/foundation/processinfo) 的 `physicalMemory` 和 [host_statistics64](https://developer.apple.com/documentation/kernel/1502863-host_statistics64) 的 `HOST_VM_INFO64` | A/D | 已用量取总量减去 `(free_count + external_page_count) × 页大小`，最低为 0。提醒使用已用量占总量的比例。 |
+| 联动内存、压缩内存、App 内存 | `wire_count`、`compressor_page_count` 和已用量 | A/D | 前两项分别乘以页大小。App 内存由已用量扣除前两项估算，最低为 0。 |
+| 内存压力 | `sysctl kern.memorystatus_vm_pressure_level` | C | 独立于内存使用率。警告或严重时，面板将内存数字标红。 |
+| GPU 利用率 | `IOAccelerator → PerformanceStatistics → Device Utilization %` | C | 多个设备取最高读数。没有可用的统计字典时显示空缺。 |
+| 主网络接口 | [System Configuration](https://developer.apple.com/documentation/systemconfiguration) 的 `SCDynamicStore`、`if_nametoindex` | A/B | 优先选择 IPv4 的 `PrimaryInterface`，缺失时查 IPv6。仅统计该接口，忽略回环和未运行的接口。 |
+| 下载、上传速率 | `sysctl NET_RT_IFLIST2` 返回的 `ifi_ibytes`、`ifi_obytes` | B/D | 字节增量除以经过时间。接口名或索引变化时重建基线。单次读取失败时显示 0，保留最后一次有效计数与时间。 |
+| 启动卷容量 | `statfs("/")` 的 `f_blocks`、`f_bavail`、`f_bsize` | B/D | 块数乘以块大小得到总量和可用量，二者之差为已用量。磁盘空间提醒只看启动卷。 |
+| 磁盘读写速率 | `IOBlockStorageDriver → Statistics` 的 `Bytes (Read)`、`Bytes (Write)` | C/D | 按设备的注册表 ID 分别计算读写速率，再合计。新设备先建立基线，读取中断后从该设备上次有效读数计算。外接盘也可能计入。 |
 
-官方依据：[ProcessInfo](https://developer.apple.com/documentation/foundation/processinfo)、[CGDisplayMode](https://developer.apple.com/documentation/coregraphics/cgdisplaymode)、[CGDisplayScreenSize](https://developer.apple.com/documentation/coregraphics/cgdisplayscreensize%28_%3A%29)。
+## 2. 电源、温度与风扇
 
-## 2. CPU
-
-| 数据 | 当前来源 | 评级 | 核对结论 |
+| 数据 | 来源 | 评级 | 口径与限制 |
 | --- | --- | --- | --- |
-| 总占用率 | 两次 `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` tick 差值 | A/D | 官方 Mach 接口；首个样本没有区间差值，显示 0 是正确的未知期处理。 |
-| User | user tick 差值 / 总 tick 差值 | A/D | 定义正确。 |
-| System | system tick 差值 / 总 tick 差值 | A/D | 定义正确。 |
-| Nice | nice tick 差值 / 总 tick 差值 | A/D | 定义正确。 |
-| Idle | idle tick 差值 / 总 tick 差值 | A/D | 定义正确。 |
-| 每核心占用 | 每个处理器的非 idle tick 差值 | A/D | 与总占用使用同一时窗，方案一致。 |
-| CPU 历史图 | 当前 CPU 样本序列 | D | 1 分钟保留快速样本，24 小时使用分钟样本；不是系统重启前的历史。 |
-| Top CPU 进程 | 进程累计 CPU 时间差 / 采样间隔 | B/D | 允许单进程超过单核 100%；UI 当前按采样值排序。 |
+| 电量、充电状态、剩余时间 | [IOKit Power Sources](https://developer.apple.com/documentation/iokit/kiopscurrentcapacitykey) | A/D | 使用首个电源的当前容量和最大容量计算百分比。剩余时间为负时按未知处理。 |
+| 外接电源、循环次数 | `AppleSmartBattery` 的 `ExternalConnected`、`CycleCount` | C | 取决于硬件提供的属性。 |
+| 整机功耗、适配器输入功率 | `PowerTelemetryData` 的 `SystemLoad`、`SystemPowerIn` | C/D | 分别从毫瓦换算为瓦，菜单栏的功耗取整机负载。 |
+| 电池功率 | `Voltage`、`InstantAmperage` | C/D | 电压和电流分别换算为伏和安后相乘，正数表示电池充电，负数表示电池供电。 |
+| 电池温度 | `AppleSmartBattery.Temperature` 或电池包、电池的 `BatteryData.Temperature` | C/D | 原始值除以 100 得摄氏度。 |
+| CPU、GPU 温度 | [SensorBridge](../Fanito/Services/SensorBridge.m) 的 IOHID 温度服务和 [SMC 读取器](../Fanito/Services/SMCSensorReader.swift) | C/D | 按 CPU、GPU 分组，对 10–110°C 的有效读数分别求平均。缺失时，M3 和 Intel 机型会尝试对应的 SMC 键。 |
+| SSD 温度 | NVMe SMART 的 `TEMPERATURE` | C/D | 采用首个成功读取的 NVMe 设备，按开尔文换算。失败时历史图可能沿用旧值，调速曲线会排除标为过期的读数。 |
+| 风扇转速和范围 | SMC 的 `FNum`、`FxAc`、`FxMn`、`FxMx` | C | 逐台读取实际转速，缓存硬件范围。无风扇或读不到时可能没有读数。 |
+| 目标转速 | `FxTg` 或 [FanController](../Fanito/Services/FanController.swift) 计算的目标 | C/D | 自动模式读取系统目标，Fanito 接管时优先显示计算目标。实际转速单独显示。 |
 
-官方依据：[host_processor_info](https://developer.apple.com/documentation/kernel/1502854-host_processor_info)。
+[温度曲线](../Fanito/Models/FanControl/FanCurve.swift) 可选 CPU、GPU、二者中较高的有效温度、SSD 或电池。控制点按摄氏度和百分比设置，每台风扇的 0% 到 100% 对应各自的最低到最高转速。预设日常调速有降速滞后和步长限制，实际下发的目标可能与当前温度直接查曲线所得的值不同。
 
-## 3. 内存
+读取数据无需安装控制服务。预设和手动调速由 [后台服务](../FanitoHelper/FanitoHelperService.swift) 写入硬件。预设持续约 30 秒缺少所需温度时，Fanito 会请求交还 macOS。睡眠前服务也会尝试交还，完整唤醒后预设要等新读数才能重新接管。手动模式的定时交还从接管成功后开始，睡眠期间暂停。
 
-| 数据 | 当前来源 | 评级 | 核对结论 |
-| --- | --- | --- | --- |
-| Total | `ProcessInfo.physicalMemory` | A | 官方公开接口。 |
-| Free | `HOST_VM_INFO64.free_count × pageSize` | A/D | 定义正确。 |
-| Cached | `(inactive_count + speculative_count) × pageSize` | A/D | 是 Fanito 的“可回收缓存”口径，不等同于 Activity Monitor 的 Cached Files 精确实现。 |
-| Used | `Total - Free - Cached` | D | 是应用定义的实际占用口径；不能称作 Memory Pressure。 |
-| Used % | `Used / Total` | D | 计算正确。 |
-| Wired | `wire_count × pageSize` | A/D | 计算正确。 |
-| Compressed | `compressor_page_count × pageSize` | A/D | 计算正确。 |
-| Swap used | `sysctl vm.swapusage` | B | 系统接口，继续使用。 |
-| Page ins | `vm_statistics64.pageins` | A | 累计计数。 |
-| Page outs | `vm_statistics64.pageouts` | A | 累计计数。 |
-| Faults | `vm_statistics64.faults` | A | 累计计数。 |
-| 内存历史图 | `Used %` 样本序列 | D | 语义为占用率历史。 |
-| Top memory 进程 | `proc_taskinfo.pti_resident_size` | B | 是 resident size，不是完整 footprint；界面应保持“Memory”而非“App Memory”措辞。 |
+## 3. 菜单栏、历史与提醒
 
-官方依据：[host_statistics64](https://developer.apple.com/documentation/kernel/1502863-host_statistics64)。
+- [菜单栏](../Fanito/Views/Components/MenuBarStatusLabel.swift) 每次显示一项。转速可选最快、平均或最慢，功耗取整机负载，温度取 CPU 和 GPU 中较高的有效值。小图表最多显示最近 18 个有效点。
+- [温度和风扇历史](../Fanito/Views/Panel/TemperatureSection.swift) 按 5 秒合并一次，同一时段保留每项最近的有效值和各传感器的最高温度。图表可看最近 10 分钟、30 分钟或 1 小时。悬停读数按图上的时间段取平均，峰值取所选范围内的最高记录。风扇柱高按各风扇在自身转速范围内的百分比取平均。
+- GPU、网络、磁盘读写和整机功耗的近期记录只在内存保留约 1 分钟。网络和磁盘图各显示最多 30 个样本。
+- [提醒](../Fanito/Services/AlertMonitor.swift) 默认关闭。开启后，CPU 占用率、内存使用率、启动卷使用率和 **CPU 温度** 的默认阈值依次为 85%、90%、90% 和 80°C。连续达到或超过阈值至少 30 秒才发通知，慢速指标越线后会复查，重复使用缓存不能单独确认持续超限。修改某项阈值后仅该项重新计时。可选每 5 分钟重复提醒。
 
-## 4. 网络
+## 4. 刷新节奏
 
-| 数据 | 当前来源 | 评级 | 核对结论 |
-| --- | --- | --- | --- |
-| 下载/上传速率 | 所有非 loopback 接口 `if_data` 字节计数差 / 时间 | B/D | 表示本机接口合计流量；VPN/bridge 可能重复计入，不能解读为运营商 WAN 速率。 |
-| Received/Sent total | 所有非 loopback 接口累计字节 | B/D | 与速率口径一致，是本次开机以来的接口计数。 |
-| 接口名、IPv4/IPv6、活跃状态 | `getifaddrs` | B | 标准本地接口枚举。 |
-| 接口类型 | `SCNetworkInterfaceCopyAll` | A | 公共 SystemConfiguration 接口。 |
-| 主接口、网关 | `SCDynamicStore` 的当前网络状态 | A/B | 系统动态状态查询，继续使用。 |
-| Wi‑Fi SSID | `CoreWLAN.CWInterface.ssid` | A | 公开接口；受系统隐私权限影响时允许为空。 |
-| Wi‑Fi RSSI | `CWInterface.rssiValue` | A | 公开接口，单位 dBm。 |
-| Wi‑Fi PHY/频道/频段 | `CWInterface.activePHYMode/wlanChannel` | A | 公开接口；枚举到文字的映射需要随新 macOS 检查。 |
-| Wi‑Fi 传输速率 | `CWInterface.transmitRate` | A | 是当前链路速率，不是互联网吞吐。 |
-| 非 Wi‑Fi 链路速率 | `if_data.ifi_baudrate` | B | 继续使用。 |
-| 网络历史图 | 下载/上传样本序列 | D | 跟随当前接口合计口径。 |
+下表列出常规目标间隔。传感器读取耗时、手动刷新和窗口切换都会影响实际时间。打开面板或需要实时读数的设置页会加快刷新，单独打开「通用」或「关于」不会提高常规采样频率。温控额外触发的采样会跳过 CPU 负载、内存、网络、磁盘读写和 GPU 利用率。
 
-官方依据：[CoreWLAN](https://developer.apple.com/documentation/corewlan)、[System Configuration](https://developer.apple.com/documentation/systemconfiguration)。
+| 工作 | 常规间隔 | 按需调整 |
+| --- | --- | --- |
+| CPU、内存、网络和磁盘计数、GPU 利用率、风扇转速 | 实时界面可选 0.3、0.5、1、2、5 秒，默认 0.5 秒 | 后台常规采样间隔至少 2 秒。 |
+| 主网卡、磁盘与 GPU 设备列表、启动卷容量 | 实时界面约 5 秒，后台约 60 秒 | 打开界面或强制刷新时可提前更新。 |
+| 电源、CPU 和 GPU 温度 | 实时界面约 5 秒，后台约 60 秒 | 运行预设或菜单栏显示温度、功耗时会加快读取。 |
+| 预设曲线评估 | 约 2 秒 | 选择 5 秒界面刷新也保留温控节奏。评估时仅在需要改变目标或重新接管时下发。 |
+| SSD SMART | 约 5 分钟 | 使用 SSD 温度调速时约 15 秒。 |
 
-## 5. 存储与磁盘
+## 5. 本机保存和导出
 
-| 数据 | 当前来源 | 评级 | 核对结论 |
-| --- | --- | --- | --- |
-| 卷名、格式、挂载点 | `mountedVolumeURLs` + `URLResourceValues` | A | 官方公开接口。 |
-| 总容量、可用容量 | `volumeTotalCapacity/volumeAvailableCapacity` | A | 当前显示“Free/Available”，语义正确；如未来表示“可安全写入量”应改用 `volumeAvailableCapacityForImportantUsage`。 |
-| 已用容量与百分比 | 总容量 - 可用容量 | D | 计算正确。 |
-| 读写字节/秒 | `IOBlockStorageDriver/Statistics` 累计值差 | C/D | I/O Registry 键未公开文档化；没有同等低成本公开实时 API。 |
-| 读写 IOPS | 同一 Statistics 的操作次数差 | C/D | 同上。 |
-| 盘型号、S.M.A.R.T.、TRIM、温度、总写入量 | NVMe/IOKit bridge | C | Apple 没有提供等价公共 SDK；必须允许不同硬盘或 macOS 版本返回空值。 |
+偏好设置和预设存入 macOS 的 `UserDefaults`。温度与风扇历史约每分钟保存一次，正常退出时有变动会再保存。文件位于 `~/Library/Application Support/com.seaony.Fanito/thermal-history.json`。启动时只载入最近一小时的数据，未运行期间不补采。
 
-官方依据：[URL resource keys](https://developer.apple.com/documentation/foundation/urlresourcekey)、[volumeAvailableCapacityForImportantUsage](https://developer.apple.com/documentation/foundation/urlresourcekey/volumeavailablecapacityforimportantusagekey)。
-
-## 6. 进程
-
-| 数据 | 当前来源 | 评级 | 核对结论 |
-| --- | --- | --- | --- |
-| PID | `proc_listallpids` | B | Darwin/libproc 接口。 |
-| 名称、可执行路径 | `proc_name/proc_pidpath` | B | 无权限时使用保守回退值。 |
-| CPU % | `pti_total_user + pti_total_system` 的差值 | B/D | 2 秒采样；隐藏时 30 秒。 |
-| Resident memory | `pti_resident_size` | B | 是驻留内存。 |
-| Threads | `pti_threadnum` | B | 当前线程数。 |
-| 排序和 Relative CPU 条 | 上述 CPU % 相对当前最高项 | D | 视觉比较，不是另一套采样。 |
-
-结论：当前一次枚举复用所有进程字段，并缓存名称/路径，已经避免每个页面重复调用；没有发现额外高频进程扫描。
-
-## 7. 电池、温度、风扇与功耗
-
-| 数据 | 当前来源 | 评级 | 核对结论 |
-| --- | --- | --- | --- |
-| 电量、充电状态、剩余/充满时间 | IOKit Power Sources (`IOPS*`) | A | Apple 公开接口，继续使用。 |
-| 外接电源 | `AppleSmartBattery.ExternalConnected` | C | 未公开 registry 键；公开 IOPS 没有完全等价字段。 |
-| 电池温度、循环次数、电压、电流 | `AppleSmartBattery` registry 属性 | C | 未公开键，允许为空。 |
-| 电池健康文字 | `PermanentFailureStatus` 推导 | C/D | 只能给出粗粒度 Normal/Service recommended，不等同系统设置的完整健康诊断。 |
-| 电池健康百分比 | `AppleRawMaxCapacity / DesignCapacity` | C/D | 是容量保持率估算，不是 Apple 对外承诺的“效率”。 |
-| System input 功率 | `PowerTelemetryData.SystemPowerIn` | C | 未公开键，允许为空。 |
-| CPU/GPU/ANE/RAM 功率 | Apple Silicon IOReport 能量计数差 / 时间 | C/D | 私有采样；没有等价公开 API。 |
-| CPU/GPU 温度及全部传感器 | IOHIDEventSystemClient，M3 回退到 SMC 键 | C | 私有传感器名称可能变化；已有 0–110°C 合理值过滤。 |
-| 风扇转速 | SMC `FNum/FxAc` | C | 私有 SMC 键；无风扇设备返回空值。 |
-| 温度/电池历史图 | 上述当前值样本序列 | D | 只包含 Fanito 运行期间的数据。 |
-
-官方依据：[IOKit Power Sources](https://developer.apple.com/documentation/iokit/kiopscurrentcapacitykey)、[time to empty](https://developer.apple.com/documentation/iokit/kiopstimetoemptykey)。
-
-## 8. GPU 与显示器
-
-| 数据 | 当前来源 | 评级 | 核对结论 |
-| --- | --- | --- | --- |
-| GPU 名称、registry ID | `MTLCopyAllDevices` / `MTLDevice` | A | 官方 Metal 接口。 |
-| 统一内存能力 | `MTLDevice.hasUnifiedMemory` | A | 官方接口。 |
-| 统一内存总量 | 统一内存设备复用物理内存容量 | A/D | Apple Silicon 口径正确。 |
-| GPU 核心数、Metal family、vendor | 一次性 `system_profiler SPDisplaysDataType -json` | B/C | 没有等价公共字段；只在首次加载运行，不进入快速采样。 |
-| 显示器像素分辨率、刷新率、物理尺寸 | Core Graphics | A | 本次已替换未公开 JSON 解析。 |
-| GPU/Renderer/Tiler % | `IOAccelerator/PerformanceStatistics` | C | 未公开 registry 键；无公共实时全系统利用率 API。 |
-| GPU allocated memory | `IOAccelerator` 的全系统分配字段 | C | 保留现有方案；`MTLDevice.currentAllocatedSize` 只适合当前进程创建的 Metal 资源，语义不同，不能替换。 |
-| GPU 客户端名称、内存、利用率 | IOAccelerator 客户端累计时间 + libproc | C/D | 私有结构；以 PID 做差并允许进程退出。 |
-
-官方依据：[MTLDevice](https://developer.apple.com/documentation/metal/mtldevice)、[currentAllocatedSize](https://developer.apple.com/documentation/metal/mtldevice/currentallocatedsize)、[CGDisplayMode](https://developer.apple.com/documentation/coregraphics/cgdisplaymode)。
-
-## 9. 菜单栏、告警与图表
-
-| 数据 | 当前来源 | 评级 | 核对结论 |
-| --- | --- | --- | --- |
-| 菜单栏 CPU/Memory/Network/Disk/Battery/Temp | 当前 `SystemSnapshot` 与对应历史 | D | 不另起采样器；多选只改变渲染。 |
-| 首页及菜单栏图表 | recent/minute history | D | 首页使用最近 1 分钟的快速历史，菜单栏电池图使用最近 12 小时的分钟历史；tooltip 是同一个样本值。 |
-| CPU/Memory/Disk/Temperature 告警 | snapshot 与用户阈值比较 | D | 通知遵循用户设置的阈值。 |
-
-## 10. 采样与性能核对
-
-| 工作 | 面板打开 | 面板隐藏 | 结论 |
-| --- | --- | --- | --- |
-| CPU、内存、接口字节、磁盘计数、GPU 快照 | 用户设置的 0.3–5 秒 | 至少 2 秒 | 打开时保证曲线，隐藏时降低常驻开销。 |
-| 进程列表 | 2 秒 | 30 秒 | 名称/路径按 PID 缓存；合理。 |
-| 电池、温度、卷、网络元数据 | 5 秒 | 60 秒 | 私有传感器不跟随 0.3 秒主循环；合理。 |
-
-没有发现主采样重入：`SystemMonitor.refreshTask` 在上一轮完成前会拒绝新一轮，因此慢采样不会并发堆积。
-
-## 11. 本次已处理与仍需明确授权的项目
-
-已处理：
-
-1. 屏幕像素分辨率与刷新率改用 Core Graphics 公开 API。
-
-保留但明确标注限制：
-
-1. GPU 全系统利用率/分配内存、温度、风扇、功耗和 NVMe 健康数据没有语义相同的公开 API，不能为了“公开”而换成错误含义的数据。
-2. 网络总流量是所有非 loopback 接口合计。若要改成“主接口/WAN 口径”，会改变现有数据定义，需要单独确定产品口径。
+面板底部的运行时间取自 `ProcessInfo.systemUptime`。[关于页](../Fanito/Views/Settings/AboutSettings.swift) 仅在用户导出诊断报告时查询电脑名称和已挂载卷数。名称优先取 `SCDynamicStoreCopyComputerName`，读不到时使用主机名。报告还包含应用版本和构建号、macOS 版本和构建号、处理器架构、CPU 与内存使用率及导出时间，保存在用户选择的位置。

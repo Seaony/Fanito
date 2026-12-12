@@ -104,9 +104,7 @@ final class UpdateController: ObservableObject {
         // 已经装上存下的版本或更新的版本，就不再提示
         let current = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let stored = UserDefaults.standard.string(forKey: PreferenceKey.availableUpdateVersion)
-        availableVersion = stored.flatMap {
-            SUStandardVersionComparator.default.compareVersion($0, toVersion: current) == .orderedDescending ? $0 : nil
-        }
+        availableVersion = Self.pendingVersion(stored, installed: current)
         resultDelegate.onResult = { [weak self] in self?.availableVersion = $0 }
 
         updater.publisher(for: \.canCheckForUpdates)
@@ -125,6 +123,12 @@ final class UpdateController: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.allowsAutomaticUpdates = $0 }
             .store(in: &observations)
+    }
+
+    static func pendingVersion(_ stored: String?, installed: String) -> String? {
+        guard let stored else { return nil }
+        return SUStandardVersionComparator.default.compareVersion(stored, toVersion: installed) == .orderedDescending
+            ? stored : nil
     }
 
     func checkForUpdates() {

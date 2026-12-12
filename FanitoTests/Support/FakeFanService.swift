@@ -40,6 +40,7 @@ nonisolated final class FakeHelper: FanHelperControlling, @unchecked Sendable {
     private var restoreOutcomes: [Error?] = []
     private var _writeGate: Gate?
     private var _buildGate: Gate?
+    private var _buildError: Error?
 
     var onConnectionReset: (@Sendable () -> Void)? {
         get { lock.withLock { _onConnectionReset } }
@@ -61,6 +62,11 @@ nonisolated final class FakeHelper: FanHelperControlling, @unchecked Sendable {
     var buildGate: Gate? {
         get { lock.withLock { _buildGate } }
         set { lock.withLock { _buildGate = newValue } }
+    }
+
+    var buildError: Error? {
+        get { lock.withLock { _buildError } }
+        set { lock.withLock { _buildError = newValue } }
     }
 
     /// 给接下来的写入排结果：nil 是成功，否则抛出这个错误。
@@ -94,6 +100,7 @@ nonisolated final class FakeHelper: FanHelperControlling, @unchecked Sendable {
 
     func runningBuild() async throws -> String {
         if let gate = buildGate { await gate.wait() }
+        if let error = buildError { throw error }
         return "1"
     }
 
@@ -107,13 +114,24 @@ nonisolated final class FakeHelper: FanHelperControlling, @unchecked Sendable {
 @MainActor
 final class FakeServiceManager: FanServiceControlling {
     var status: FanServiceRegistration = .enabled
+    var registrationResult: FanServiceRegistration = .enabled
+    var registrationError: Error?
+    var needsUpdate = false
+    private(set) var openedSettings = false
+    private(set) var reRegistrations = 0
 
     func refresh() -> FanServiceRegistration { status }
-    func register() throws {}
-    func openSettings() {}
-    func needsReRegistration(runningBuild: String?) -> Bool { false }
+    func register() throws {
+        if let registrationError { throw registrationError }
+        status = registrationResult
+    }
+    func openSettings() { openedSettings = true }
+    func needsReRegistration(runningBuild: String?) -> Bool { needsUpdate }
     func markCurrentBundleRegistered() {}
-    func reRegister() async throws {}
+    func reRegister() async throws {
+        reRegistrations += 1
+        try register()
+    }
 }
 
 /// 服务回复的几种失败。
@@ -122,6 +140,12 @@ nonisolated enum FakeFailure {
     static var smc: Error {
         HelperClientError(message: HelperControlFailure(
             code: .smcOperationFailed, smcKey: "F0Tg", resultCode: 1, message: "test write failure"
+        ).encodedReply())
+    }
+
+    static var lockout: Error {
+        HelperClientError(message: HelperControlFailure(
+            code: .unlockTimeout, fanIndex: 0, message: "test lockout"
         ).encodedReply())
     }
 

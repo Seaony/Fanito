@@ -6,7 +6,7 @@ Fanito 用 Sparkle 做应用内更新，更新文件放在 GitHub Releases。发
 
 1. 检查分支、工作区、远端同步、GitHub 登录、签名证书、公证凭据、Sparkle 密钥和版本是否已发布。
 2. 按上一个正式 Release 的 `appcast.xml` 把 build number 加 1。
-3. 构建 `arm64` + `x86_64` 通用应用，用 Developer ID 由内到外逐个签名，开启 Hardened Runtime 并带时间戳。
+3. 构建 `arm64` + `x86_64` 通用应用，用 Developer ID 由内到外逐个签名，开启 Hardened Runtime 并带时间戳。Release 关闭代码覆盖率，产物校验会拒绝主程序或控制服务中仍带覆盖率计数器的构建。
 4. 用 `dmgbuild` 打 DMG 并签名，只把 DMG 交给 Apple 公证一次，通过后给 DMG 和应用装订票据。
 5. 用装订好的应用打 ZIP，生成 Release Notes 和带 EdDSA 签名的 `appcast.xml`。
 6. 推送版本标签，先建草稿 Release 上传 DMG、ZIP、`appcast.xml`，再正式发布，并核对线上更新源已指向新版本。

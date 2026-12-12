@@ -24,6 +24,12 @@ protocol FanServiceControlling: AnyObject {
 /// 用 SMAppService 注册 / 注销随 App 打包的特权后台服务。
 @MainActor
 final class FanServiceManager: FanServiceControlling {
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
     private var service: SMAppService {
         SMAppService.daemon(plistName: FanitoService.helperPlistName)
     }
@@ -69,7 +75,6 @@ final class FanServiceManager: FanServiceControlling {
     /// App 被覆盖更新或换了位置后，旧版服务进程还在跑，要重新注册一次才会换成新版。
     /// `runningBuild` 是服务自己报的构建号。
     func needsReRegistration(runningBuild: String?) -> Bool {
-        let defaults = UserDefaults.standard
         // 服务读不到构建号时报 "unknown"，没有可比的信息，不据此重装
         if let runningBuild, runningBuild != "unknown", runningBuild != Self.currentBuild { return true }
         let savedPath = defaults.string(forKey: Self.registeredPathKey)
@@ -78,7 +83,6 @@ final class FanServiceManager: FanServiceControlling {
 
     /// 记下当前这份 App 已经对应了正在跑的服务。
     func markCurrentBundleRegistered() {
-        let defaults = UserDefaults.standard
         defaults.set(Bundle.main.bundlePath, forKey: Self.registeredPathKey)
     }
 

@@ -97,19 +97,16 @@ actor SystemSampler {
 
     private let probes: Probes?
 
+    private let hostPort = mach_host_self()
     private var previousCPUTicks: [CPUTicks] = []
     private var previousNetworkBytes: (
         interfaceName: String?,
         interfaceIndex: UInt32,
         received: UInt64,
         sent: UInt64,
-        date: Date
+        uptime: TimeInterval
     )?
-    private var previousDiskCounters: (
-        readBytes: UInt64,
-        writtenBytes: UInt64,
-        date: Date
-    )?
+    private var diskCounters = DiskCounters()
     private let smcReader = SMCSensorReader()
 
     // 持久化复用有效系统句柄；仅缓存成功结果，首次失败会在后续刷新时重试
@@ -119,7 +116,7 @@ actor SystemSampler {
     private var primaryInterfaceName: String?
     private var primaryInterfaceIndex: UInt32 = 0
 
-    private var blockStorageServices: [io_service_t] = []
+    private var blockStorageServices: [UInt64: io_service_t] = [:]
     private var gpuAcceleratorServices: [io_service_t] = []
     private var batteryService: io_service_t = 0
     private var batteryPackService: io_service_t = 0
@@ -138,9 +135,10 @@ actor SystemSampler {
     private var cachedMaxRPM: [Int: Double] = [:]
     private var cachedModeKey: [Int: UInt32] = [:]
 
-    private var lastPeripheralSample: Date?
-    private var lastDriveHealthSample: Date?
-    private var lastLiveThermalSample: Date?
+    private var lastPeripheralSample: TimeInterval?
+    private var lastVolumeSample: TimeInterval?
+    private var lastDriveHealthSample: TimeInterval?
+    private var lastLiveThermalSample: TimeInterval?
 
     private let peripheralInterval: TimeInterval = 5
     private let driveHealthInterval: TimeInterval = 5 * 60
@@ -154,7 +152,8 @@ actor SystemSampler {
     }
 
     deinit {
-        for service in blockStorageServices { IOObjectRelease(service) }
+        mach_port_deallocate(mach_task_self_, hostPort)
+        for service in blockStorageServices.values { IOObjectRelease(service) }
         if probes?.matchGPUServices == nil {
             for service in gpuAcceleratorServices { IOObjectRelease(service) }
         }
@@ -182,8 +181,12 @@ actor SystemSampler {
     }
 
     /// livePower：菜单栏显示功耗或温度，面板关着也要按预设模式的节奏读温度、功耗这一块
-    func sample(forceSlowMetrics: Bool = false, livePower: Bool = false) -> SystemSnapshot {
+    func sample(
+        forceSlowMetrics: Bool = false, livePower: Bool = false,
+        controlOnly: Bool = false, afterWake: Bool = false, recheckVolume: Bool = false
+    ) -> SystemSnapshot {
         let now = probes?.now?() ?? Date()
+        let uptime = probes?.now == nil ? ProcessInfo.processInfo.systemUptime : now.timeIntervalSinceReferenceDate
         let demand = FanThermalDemand.current
         if hostIdentity == nil {
             hostIdentity = Self.loadHostIdentity()
@@ -191,34 +194,34 @@ actor SystemSampler {
 
         let readControlState = demand.needsFanControlState || isPanelVisible || forceSlowMetrics || !hasSampledForceTestOnce
         let readTargets = isPanelVisible || forceSlowMetrics
-        var refreshedGPUThisPass = false
 
-        if forceSlowMetrics || shouldRefresh(
-            lastPeripheralSample,
-            at: now,
-            interval: isPanelVisible ? peripheralInterval : idlePeripheralInterval
-        ) {
+        let refreshPeripherals = !controlOnly && (forceSlowMetrics || shouldRefresh(
+            lastPeripheralSample, at: uptime, interval: isPanelVisible ? peripheralInterval : idlePeripheralInterval
+        ))
+        if refreshPeripherals {
             refreshBlockStorageServices()
             refreshGPUServices()
-            refreshedGPUThisPass = true
             refreshPrimaryInterface()
-            cachedVolumes = sampleRootVolume()
+            lastPeripheralSample = uptime
+        }
+        var didSampleVolume = false
+        if refreshPeripherals || (recheckVolume && shouldRefresh(lastVolumeSample, at: uptime, interval: peripheralInterval)) {
+            if let volumes = sampleRootVolume() {
+                cachedVolumes = volumes
+                didSampleVolume = true
+            }
+            lastVolumeSample = uptime
+        }
+        // 允许定时器少量提前，避免两秒一轮的调速偶尔要等到第四秒才有新温度。
+        let didSampleChip = refreshPeripherals || ((demand.needsLiveChipTemperature || livePower) &&
+            shouldRefresh(lastLiveThermalSample, at: uptime, interval: FanThermalDemand.liveChipInterval - 0.1))
+        if didSampleChip {
             cachedPower = samplePower(
                 readControlState: readControlState,
                 readTargets: readTargets,
                 refreshFanCount: reportedFanCount == 0
             )
-            lastPeripheralSample = now
-            lastLiveThermalSample = now
-        } else if demand.needsLiveChipTemperature || livePower,
-                  shouldRefresh(lastLiveThermalSample, at: now, interval: FanThermalDemand.liveChipInterval) {
-            // 预设（曲线）模式在跑，或菜单栏显示功耗、温度：只加快温度、风扇、电池这一块，卷和网络接口仍按原节奏
-            cachedPower = samplePower(
-                readControlState: readControlState,
-                readTargets: readTargets,
-                refreshFanCount: reportedFanCount == 0
-            )
-            lastLiveThermalSample = now
+            lastLiveThermalSample = uptime
         } else {
             // 外设缓存期内只读风扇动态键
             cachedPower.fans = sampleFans(
@@ -232,7 +235,9 @@ actor SystemSampler {
             ? min(driveHealthInterval, FanThermalDemand.liveSSDInterval)
             : driveHealthInterval
         let effectiveDriveInterval = forceSlowMetrics ? min(driveInterval, FanThermalDemand.liveSSDInterval) : driveInterval
-        if shouldRefresh(lastDriveHealthSample, at: now, interval: effectiveDriveInterval) {
+        let didSampleSSD = afterWake || ((!controlOnly || demand.needsLiveSSDTemperature) &&
+            shouldRefresh(lastDriveHealthSample, at: uptime, interval: effectiveDriveInterval))
+        if didSampleSSD {
             var temp = Double.nan
             var warning: UInt8 = 0
             if FanitoNVMeSMARTRead(&temp, &warning), temp.isFinite {
@@ -245,7 +250,7 @@ actor SystemSampler {
                 // 读取失败：保留旧值给监控显示，但标成过期，曲线据此走「读不到温度」
                 cachedDriveHealth.temperatureIsStale = true
             }
-            lastDriveHealthSample = now
+            lastDriveHealthSample = uptime
         }
 
         cachedPower.reportedFanCount = reportedFanCount
@@ -253,32 +258,36 @@ actor SystemSampler {
 
         return SystemSnapshot(
             date: now,
+            sampledAt: uptime,
+            didSampleChip: didSampleChip,
+            didSampleSSD: didSampleSSD,
+            didSampleVolume: didSampleVolume,
             host: hostIdentity?.details ?? HostDetails(),
-            cpu: sampleCPU(),
-            memory: sampleMemory(),
-            network: sampleNetwork(at: now),
-            diskActivity: sampleDiskActivity(at: now),
+            cpu: controlOnly ? CPUUsage() : sampleCPU(),
+            memory: controlOnly ? MemoryUsage() : sampleMemory(),
+            network: controlOnly ? NetworkUsage() : sampleNetwork(at: uptime),
+            diskActivity: controlOnly ? DiskActivity() : sampleDiskActivity(at: uptime),
             driveHealth: cachedDriveHealth,
             volumes: cachedVolumes,
             power: cachedPower,
             gpuDevices: [],
-            gpu: sampleGPU(allowRefreshIfEmpty: !refreshedGPUThisPass)
+            gpu: controlOnly ? GPUUsage() : sampleGPU(allowRefreshIfEmpty: !refreshPeripherals)
         )
     }
 
-    private func shouldRefresh(_ previous: Date?, at date: Date, interval: TimeInterval) -> Bool {
+    private func shouldRefresh(_ previous: TimeInterval?, at uptime: TimeInterval, interval: TimeInterval) -> Bool {
         guard let previous else { return true }
-        return date.timeIntervalSince(previous) >= interval
+        return uptime - previous >= interval
     }
 
     // MARK: - CPU & 内存
 
-    private func sampleCPU() -> CPUUsage {
+    func sampleCPU() -> CPUUsage {
         var cpuCount: natural_t = 0
         var info: processor_info_array_t?
         var infoCount: mach_msg_type_number_t = 0
         let result = host_processor_info(
-            mach_host_self(),
+            hostPort,
             PROCESSOR_CPU_LOAD_INFO,
             &cpuCount,
             &info,
@@ -359,14 +368,14 @@ actor SystemSampler {
         return UInt64(UInt32.max) - previous + current + 1
     }
 
-    private func sampleMemory() -> MemoryUsage {
+    func sampleMemory() -> MemoryUsage {
         var statistics = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size
         )
         let result = withUnsafeMutablePointer(to: &statistics) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, rebound, &count)
             }
         }
 
@@ -498,7 +507,7 @@ actor SystemSampler {
         }
     }
 
-    private func sampleNetwork(at date: Date) -> NetworkUsage {
+    private func sampleNetwork(at uptime: TimeInterval) -> NetworkUsage {
         // 单次 sysctl 读取失败时保留最后一次有效计数与时间，绝不用 0 覆盖基线制造虚假尖峰
         guard let counters = readPrimaryInterfaceBytes() else {
             return NetworkUsage(
@@ -512,7 +521,7 @@ actor SystemSampler {
 
         let received = counters.received
         let sent = counters.sent
-        let elapsed = previousNetworkBytes.map { date.timeIntervalSince($0.date) } ?? 0
+        let elapsed = previousNetworkBytes.map { uptime - $0.uptime } ?? 0
         let hasSameInterface = previousNetworkBytes?.interfaceName == primaryInterfaceName
             && previousNetworkBytes?.interfaceIndex == primaryInterfaceIndex
         let previousReceived = hasSameInterface ? (previousNetworkBytes?.received ?? received) : received
@@ -521,7 +530,7 @@ actor SystemSampler {
         let sentDelta = sent >= previousSent ? sent - previousSent : 0
         let download = elapsed > 0 ? Double(receivedDelta) / elapsed : 0
         let upload = elapsed > 0 ? Double(sentDelta) / elapsed : 0
-        previousNetworkBytes = (primaryInterfaceName, primaryInterfaceIndex, received, sent, date)
+        previousNetworkBytes = (primaryInterfaceName, primaryInterfaceIndex, received, sent, uptime)
 
         return NetworkUsage(
             downloadBytesPerSecond: download,
@@ -534,9 +543,9 @@ actor SystemSampler {
 
     // MARK: - 磁盘与卷
 
-    private func sampleRootVolume() -> [VolumeUsage] {
+    private func sampleRootVolume() -> [VolumeUsage]? {
         var st = statfs()
-        guard statfs("/", &st) == 0 else { return cachedVolumes }
+        guard statfs("/", &st) == 0 else { return nil }
         let blockSize = Int64(st.f_bsize)
         let total = Int64(st.f_blocks) * blockSize
         let available = Int64(st.f_bavail) * blockSize
@@ -551,6 +560,43 @@ actor SystemSampler {
         ]
     }
 
+    nonisolated struct DiskCounters {
+        // 每块盘、每个方向各留一份有效基线，读不到时保留上次的字节数和时间。
+        private struct Counter {
+            var previous: (bytes: UInt64, uptime: TimeInterval)?
+
+            mutating func rate(_ bytes: UInt64?, at uptime: TimeInterval) -> Double {
+                guard let bytes else { return 0 }
+                defer { previous = (bytes, uptime) }
+                guard let previous, bytes >= previous.bytes, uptime > previous.uptime else { return 0 }
+                return Double(bytes - previous.bytes) / (uptime - previous.uptime)
+            }
+        }
+
+        private var devices: [UInt64: (read: Counter, write: Counter)] = [:]
+
+        mutating func retainDevices(in services: [UInt64: io_service_t]) {
+            devices = devices.filter { services[$0.key] != nil }
+        }
+
+        mutating func sample(
+            _ services: [UInt64: io_service_t], at uptime: TimeInterval,
+            statistics: (io_service_t) -> [String: Any]?
+        ) -> DiskActivity {
+            var activity = DiskActivity()
+            for (id, service) in services {
+                guard let values = statistics(service) else { continue }
+                var counters = devices[id] ?? (read: Counter(), write: Counter())
+                let read = (values["Bytes (Read)"] as? NSNumber)?.uint64Value
+                let write = (values["Bytes (Write)"] as? NSNumber)?.uint64Value
+                activity.readBytesPerSecond += counters.read.rate(read, at: uptime)
+                activity.writeBytesPerSecond += counters.write.rate(write, at: uptime)
+                devices[id] = counters
+            }
+            return activity
+        }
+    }
+
     private func refreshBlockStorageServices() {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
@@ -560,45 +606,29 @@ actor SystemSampler {
         ) == KERN_SUCCESS else { return }
         defer { IOObjectRelease(iterator) }
 
-        var matched: [io_service_t] = []
+        var matched: [UInt64: io_service_t] = [:]
         var service = IOIteratorNext(iterator)
         while service != 0 {
-            matched.append(service)
+            var id: UInt64 = 0
+            if IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS, matched[id] == nil {
+                matched[id] = service
+            } else {
+                IOObjectRelease(service)
+            }
             service = IOIteratorNext(iterator)
         }
-        for old in blockStorageServices { IOObjectRelease(old) }
+        for old in blockStorageServices.values { IOObjectRelease(old) }
         blockStorageServices = matched
+        diskCounters.retainDevices(in: matched)
     }
 
-    private func sampleDiskActivity(at date: Date) -> DiskActivity {
+    private func sampleDiskActivity(at uptime: TimeInterval) -> DiskActivity {
         if blockStorageServices.isEmpty {
             refreshBlockStorageServices()
         }
-        var totalRead: UInt64 = 0
-        var totalWritten: UInt64 = 0
-        for service in blockStorageServices {
-            if let statistics = IORegistryEntryCreateCFProperty(
-                service,
-                "Statistics" as CFString,
-                kCFAllocatorDefault,
-                0
-            )?.takeRetainedValue() as? [String: Any] {
-                totalRead &+= (statistics["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
-                totalWritten &+= (statistics["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
-            }
+        return diskCounters.sample(blockStorageServices, at: uptime) { service in
+            registryProperty(service, "Statistics" as CFString) as? [String: Any]
         }
-
-        let elapsed = previousDiskCounters.map { date.timeIntervalSince($0.date) } ?? 0
-        let priorRead = previousDiskCounters?.readBytes ?? totalRead
-        let priorWritten = previousDiskCounters?.writtenBytes ?? totalWritten
-        let readDelta = totalRead >= priorRead ? totalRead - priorRead : 0
-        let writeDelta = totalWritten >= priorWritten ? totalWritten - priorWritten : 0
-        previousDiskCounters = (totalRead, totalWritten, date)
-
-        return DiskActivity(
-            readBytesPerSecond: elapsed > 0 ? Double(readDelta) / elapsed : 0,
-            writeBytesPerSecond: elapsed > 0 ? Double(writeDelta) / elapsed : 0
-        )
     }
 
     // MARK: - 电池、温度与风扇

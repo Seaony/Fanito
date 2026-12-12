@@ -8,7 +8,7 @@ nonisolated final class SMCSensorReader {
         case readKeyInfo = 9
     }
 
-    private struct KeyData {
+    struct KeyData {
         typealias Bytes = (
             UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
             UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
@@ -89,27 +89,45 @@ nonisolated final class SMCSensorReader {
         return keys
     }()
 
+    /// 故障测试使用独立的假连接，不能打开或关闭实际 SMC 端口。
+    struct Probes {
+        let uptime: () -> TimeInterval
+        let open: () -> io_connect_t
+        let close: (io_connect_t) -> Void
+        let call: (io_connect_t, KeyData, inout KeyData) -> kern_return_t
+    }
+
+    private let probes: Probes?
     private var connection: io_connect_t = 0
+    private var retryAfter: TimeInterval = 0
     /// 每个 SMC 键的 dataSize/dataType 是固件常量，缓存后省掉一半内核调用
     private var keyInfoCache: [UInt32: CachedKeyInfo] = [:]
     /// 固件明确返回 kSMCKeyNotFound (0x84) 的键在本机不存在，避免反复试探
     private var missingKeys: Set<UInt32> = []
 
-    init() {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
-        guard service != 0 else { return }
-        defer { IOObjectRelease(service) }
-        guard IOServiceOpen(service, mach_task_self_, 0, &connection) == kIOReturnSuccess else {
-            connection = 0
-            return
-        }
+    init(probes: Probes? = nil) {
+        self.probes = probes
     }
 
-    deinit {
-        if connection != 0 {
-            IOServiceClose(connection)
-        }
+    private var uptime: TimeInterval { probes?.uptime() ?? ProcessInfo.processInfo.systemUptime }
+
+    private func openConnection() -> io_connect_t {
+        if let probes { return probes.open() }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
+        guard service != 0 else { return 0 }
+        defer { IOObjectRelease(service) }
+        var port: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, 0, &port) == kIOReturnSuccess else { return 0 }
+        return port
     }
+
+    private func closeConnection() {
+        guard connection != 0 else { return }
+        if let probes { probes.close(connection) } else { IOServiceClose(connection) }
+        connection = 0
+    }
+
+    deinit { closeConnection() }
 
     static func fourCharacterCode(_ string: String) -> UInt32? {
         let utf8 = string.utf8
@@ -134,12 +152,22 @@ nonisolated final class SMCSensorReader {
     }
 
     func value(forKeyCode keyCode: UInt32) -> Double? {
-        guard connection != 0, !missingKeys.contains(keyCode) else { return nil }
+        guard !missingKeys.contains(keyCode) else { return nil }
+        if connection == 0 {
+            // 一轮会读几十个键，端口不可用时不要逐键重开。
+            guard uptime >= retryAfter else { return nil }
+            connection = openConnection()
+            guard connection != 0 else {
+                retryAfter = uptime + 1
+                return nil
+            }
+        }
 
         if let cached = keyInfoCache[keyCode] {
             if let decoded = readBytes(keyCode: keyCode, info: cached) {
                 return decoded
             }
+            guard connection != 0 else { return nil }
             // 罕见情况下缓存失效，清掉重查一次 keyInfo
             keyInfoCache.removeValue(forKey: keyCode)
         }
@@ -223,14 +251,20 @@ nonisolated final class SMCSensorReader {
 
     private func call(_ input: inout KeyData, output: inout KeyData) -> kern_return_t {
         var outputSize = MemoryLayout<KeyData>.stride
-        return IOConnectCallStructMethod(
-            connection,
-            UInt32(Command.kernelIndex.rawValue),
-            &input,
-            MemoryLayout<KeyData>.stride,
-            &output,
-            &outputSize
+        let result = probes?.call(connection, input, &output) ?? IOConnectCallStructMethod(
+            connection, UInt32(Command.kernelIndex.rawValue), &input, MemoryLayout<KeyData>.stride, &output, &outputSize
         )
+        switch result {
+        case MACH_SEND_INVALID_DEST, MACH_SEND_INVALID_RIGHT, MIG_SERVER_DIED,
+             kIOReturnNoDevice, kIOReturnNotOpen, kIOReturnNotAttached, kIOReturnOffline:
+            closeConnection()
+            retryAfter = uptime + 1
+            keyInfoCache.removeAll(keepingCapacity: true)
+            missingKeys.removeAll(keepingCapacity: true)
+        default:
+            break
+        }
+        return result
     }
 
     private static func unsigned16(_ raw: UnsafeRawBufferPointer) -> UInt16 {

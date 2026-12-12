@@ -34,6 +34,14 @@ if [[ ! -d "$app_path/Contents/Frameworks/Sparkle.framework" ]]; then
     exit 1
 fi
 
+for executable in "$app_path/Contents/MacOS/Fanito" "$app_path/Contents/Library/LaunchServices/com.seaony.Fanito.helper"; do
+    sections="$(xcrun size -arch all -m "$executable")"
+    if grep -Eq '__llvm_(covmap|prf_cnts)' <<< "$sections"; then
+        echo "Code coverage is enabled in the release executable: $executable" >&2
+        exit 1
+    fi
+done
+
 codesign --verify --deep --strict --verbose=2 "$app_path"
 
 if [[ -n "$appcast_path" ]]; then

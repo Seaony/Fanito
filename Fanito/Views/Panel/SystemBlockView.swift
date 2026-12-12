@@ -334,12 +334,18 @@ private struct CoreBarsGraphic: View {
 
 // MARK: - 内存方格阵（独立子视图隔离悬停，保留 0.24s 颜色过渡动画）
 
-private struct MemoryCellsGraphic: View {
+struct MemoryCellsGraphic: View {
     let memory: MemoryUsage
-    @State private var hoveredColumn: Int?
+    @State private var hoveredCell: Int?
 
     private static let columns = 16
+    private static let gap: CGFloat = 2
     private static let opacities: [Double] = [0.85, 0.5, 0.28]
+
+    static func cellIndex(at location: CGPoint, in size: CGSize) -> Int {
+        let column = min(columns - 1, max(0, Int(location.x * CGFloat(columns) / (size.width + gap))))
+        return column * 2 + (location.y < size.height / 2 ? 0 : 1)
+    }
 
     var body: some View {
         let total = Double(max(1, memory.totalBytes))
@@ -357,9 +363,9 @@ private struct MemoryCellsGraphic: View {
         }
 
         return GeometryReader { proxy in
-            let gap: CGFloat = 2
+            let gap = Self.gap
             let cellWidth = (proxy.size.width - gap * CGFloat(Self.columns - 1)) / CGFloat(Self.columns)
-            let hoveredKind = hoveredColumn.flatMap { kindOf($0 * 2) }
+            let hoveredKind = hoveredCell.flatMap(kindOf)
 
             HStack(spacing: gap) {
                 ForEach(0..<Self.columns, id: \.self) { column in
@@ -374,29 +380,29 @@ private struct MemoryCellsGraphic: View {
                 }
             }
             .fanitoAnimation(FanitoMotion.data, value: memory.usedBytes)
-            .chartTooltip(hoveredColumn == nil ? nil : ChartTooltip(
+            .chartTooltip(hoveredCell == nil ? nil : ChartTooltip(
                 title: FanitoLocalization.format("%@ of %@ used", PanelFormat.bytes(memory.usedBytes), PanelFormat.bytes(memory.totalBytes)),
                 rows: [
                     .init(name: FanitoLocalization.string("App memory"), value: PanelFormat.bytes(apps), isEmphasized: hoveredKind == 0),
                     .init(name: FanitoLocalization.string("Wired memory"), value: PanelFormat.bytes(wired), isEmphasized: hoveredKind == 1),
                     .init(name: FanitoLocalization.string("Compressed"), value: PanelFormat.bytes(compressed), isEmphasized: hoveredKind == 2),
                 ]
-            ), at: hoveredColumn.map { CGFloat($0) * (cellWidth + gap) + cellWidth / 2 } ?? 0, width: proxy.size.width)
+            ), at: hoveredCell.map { CGFloat($0 / 2) * (cellWidth + gap) + cellWidth / 2 } ?? 0, width: proxy.size.width)
             .overlay {
                 Color.clear
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let location):
-                            let col = min(Self.columns - 1, max(0, Int(location.x / (cellWidth + gap))))
-                            if hoveredColumn != col { hoveredColumn = col }
+                            let cell = Self.cellIndex(at: location, in: proxy.size)
+                            if hoveredCell != cell { hoveredCell = cell }
                         case .ended:
-                            if hoveredColumn != nil { hoveredColumn = nil }
+                            if hoveredCell != nil { hoveredCell = nil }
                         }
                     }
             }
         }
-        .onDisappear { hoveredColumn = nil }
+        .onDisappear { hoveredCell = nil }
         .frame(height: 24)
     }
 }

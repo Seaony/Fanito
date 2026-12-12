@@ -139,7 +139,7 @@ struct FanControlSection: View {
                 fanController.selectAutomatic()
             }
             ForEach(fanController.presets) { preset in
-                chip(preset.id.token, preset.title, fanController.mode == .preset(preset.id)) {
+                chip(preset.id.token, preset.modeTitle, fanController.mode == .preset(preset.id)) {
                     fanController.selectPreset(preset.id)
                 }
             }

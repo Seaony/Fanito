@@ -49,13 +49,7 @@ struct MenuBarStatusLabel: View {
                     redraws &+= 1
                     return
                 }
-                // 图表模式：只有绘制内容变化时才刷新标签
-                let next = MenuBarGraphRenderer(item: currentItem())
-                if next.drawing != renderer.drawing {
-                    redraws &+= 1
-                } else {
-                    overlays.update(next, isPaused: playback.isPaused)
-                }
+                if currentItem() != item { redraws &+= 1 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
                 updateOverlays()
@@ -85,6 +79,10 @@ struct MenuBarStatusLabel: View {
 
     /// 标签不一定每次采样都刷新，风扇图层按最新的转速更新
     private func updateOverlays() {
+        guard (MenuBarDisplayStyle(rawValue: style) ?? .iconValue).showsIcon else {
+            overlays.removeAll()
+            return
+        }
         overlays.update(MenuBarGraphRenderer(item: currentItem()), isPaused: playback.isPaused)
     }
 }
@@ -122,12 +120,28 @@ struct MenuBarStrip: View {
             }
         }
 
+        private static let graphPointCount = 18
+
         private static func history(_ shown: MenuBarValue, fanValue: MenuBarFanValue, monitor: SystemMonitor) -> [Double] {
             switch shown {
-            case .fanSpeed: monitor.thermalHistory.compactMap { fanValue.rpm($0.fanRPM) }
-            case .power: monitor.powerHistory
-            case .temperature: monitor.thermalHistory.compactMap { hotterChip($0.cpu, $0.gpu) }
+            case .fanSpeed: recentValues(monitor.thermalHistory) { fanValue.rpm($0.fanRPM) }
+            case .power: Array(monitor.powerHistory.suffix(graphPointCount))
+            case .temperature: recentValues(monitor.thermalHistory) { hotterChip($0.cpu, $0.gpu) }
             }
+        }
+
+        /// 缺失读数不占图表点位，倒序取满再恢复时间顺序。
+        static func recentValues(
+            _ history: [SystemMonitor.ThermalSample], value: (SystemMonitor.ThermalSample) -> Double?
+        ) -> [Double] {
+            var result: [Double] = []
+            result.reserveCapacity(graphPointCount)
+            for sample in history.reversed() {
+                if let reading = value(sample) { result.append(reading) }
+                if result.count == graphPointCount { break }
+            }
+            result.reverse()
+            return result
         }
 
         /// 温度取 CPU、GPU 较高者，和强冷曲线用的温度来源一致
@@ -157,8 +171,6 @@ struct MenuBarStrip: View {
 
 private struct MenuBarGraphRenderer {
     private static let graphSize = NSSize(width: 22, height: 12)
-    /// 小图表只画最近这么多个点
-    private static let graphPointCount = 18
     private static let graphTextSpacing: CGFloat = 4
     private static let valueAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
@@ -201,21 +213,6 @@ private struct MenuBarGraphRenderer {
         MenuBarGraphRenderer(copying: self, fanTurnsPerSecond: turnsPerSecond)
     }
 
-    /// 决定标签图片长什么样的全部数据；图表只算画出来的那几个点，风扇转速只影响动画图层，都不多算
-    struct Drawing: Equatable {
-        let text: String
-        let graph: [Double]?
-        let showsIcon: Bool
-        let hasFanPlacement: Bool
-    }
-
-    var drawing: Drawing {
-        Drawing(
-            text: text, graph: graph.map { Array($0.suffix(Self.graphPointCount)) },
-            showsIcon: showsIcon, hasFanPlacement: fanPlacement != nil
-        )
-    }
-
     /// `includesFanIcon` 为 false 时风扇图标留空，由动画图层在原位置绘制
     func label(includesFanIcon: Bool) -> some View {
         let image = NSImage(size: size, flipped: false) { [self] bounds in
@@ -242,8 +239,7 @@ private struct MenuBarGraphRenderer {
             .accessibilityLabel(accessibilityLabel)
     }
 
-    private static func drawGraph(_ source: [Double], in bounds: NSRect) {
-        let values = Array(source.suffix(graphPointCount))
+    private static func drawGraph(_ values: [Double], in bounds: NSRect) {
         guard !values.isEmpty else { return }
         let minimum = values.min() ?? 0
         let maximum = values.max() ?? minimum

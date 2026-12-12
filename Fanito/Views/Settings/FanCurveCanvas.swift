@@ -86,6 +86,7 @@ struct FanCurveCanvas: View {
 
     var body: some View {
         GeometryReader { geometry in
+            let points = displayPoints
             let plot = CGRect(
                 x: Self.left, y: Self.top,
                 width: max(1, geometry.size.width - Self.left - Self.right),
@@ -93,12 +94,12 @@ struct FanCurveCanvas: View {
             )
             ZStack(alignment: .topLeading) {
                 chrome(plot)
-                curveLayer(plot)
+                curveLayer(plot, points: points)
                 if let current { nowMarker(current, plot: plot) }
-                if let id = draggingID, let point = displayPoints.first(where: { $0.id == id }) {
+                if let id = draggingID, let point = points.first(where: { $0.id == id }) {
                     dragLabel(point, plot: plot)
                 }
-                ForEach(Array(displayPoints.enumerated()), id: \.element.id) { index, point in
+                ForEach(Array(points.enumerated()), id: \.element.id) { index, point in
                     handle(point, index: index, plot: plot)
                 }
             }
@@ -195,9 +196,9 @@ struct FanCurveCanvas: View {
         .accessibilityHidden(true)
     }
 
-    private func curveLayer(_ plot: CGRect) -> some View {
+    private func curveLayer(_ plot: CGRect, points: [FanCurvePoint]) -> some View {
         let steps = 96
-        let profile = FanCurveProfile(sensor: curve.sensor, points: displayPoints)
+        let profile = TemperatureFanCurve(points: points)
         let samples = (0...steps).map { step -> CGPoint in
             let celsius = minC + (maxC - minC) * Double(step) / Double(steps)
             return position(celsius, profile.percent(at: celsius), plot)

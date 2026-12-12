@@ -30,6 +30,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 }
 
 struct SettingsView: View {
+    let onLiveDataChange: (Bool) -> Void
     @State private var section: SettingsSection = .fans
     @AppStorage(PreferenceKey.appLanguage) private var appLanguage = AppLanguage.english.rawValue
 
@@ -50,6 +51,9 @@ struct SettingsView: View {
                 .tabItem { Label { Text(item.title) } icon: { item.icon } }
                 .tag(item)
             }
+        }
+        .onChange(of: section, initial: true) { _, section in
+            onLiveDataChange(section != .general && section != .about)
         }
         .id(appLanguage)
         .frame(width: 640)
