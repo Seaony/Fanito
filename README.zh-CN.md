@@ -1,69 +1,67 @@
-<div align="center">
+<p align="center">
+  <a href="https://fanito.mameya.app/zh/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/icon-512-dark.png">
+      <img src="docs/assets/icon-512.png" width="96" alt="Fanito">
+    </picture>
+  </a>
+</p>
 
-<a href="https://github.com/Seaony/Fanito/releases/latest"><img src="Fanito/AppIcon.icon/Assets/AppIcon-light.png" width="112" alt="Fanito"></a>
+<h1 align="center">Fanito</h1>
 
-# Fanito
+<p align="center">
+  <strong>风扇突然响了，看看刚才哪儿热了。</strong><br>
+  点开 Mac 菜单栏，对照温度曲线和风扇转速。支持调速的机型还可以自定义风扇曲线。
+</p>
 
-### 点一下菜单栏，看清这台 Mac 的状态。
+<p align="center">
+  <a href="https://github.com/Seaony/Fanito/releases/latest"><strong>下载 Mac 版</strong></a> ·
+  <a href="https://fanito.mameya.app/zh/">官网</a> ·
+  <a href="README.md">English</a><br>
+  <sub>macOS 15 及以上 · 支持 Apple 芯片和 Intel 芯片 · 已签名并通过 Apple 公证</sub>
+</p>
 
-**在菜单栏查看温度、风扇转速和功耗。**<br>
-在支持的 Mac 上，还能按温度曲线调速，或让 macOS 自动控制风扇。
+<p align="center">
+  <img src="docs/assets/promo/fanito-demo-zh.gif" width="400" alt="Fanito 菜单栏面板，展示风扇转速、温度曲线和系统负载的变化">
+  <br><sub>菜单栏面板演示，使用示例数据</sub>
+</p>
 
-![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?logo=apple&logoColor=white) ![Swift 5](https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white) ![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-0A84FF?logo=swift&logoColor=white)
+## 第一次打开 Fanito
 
-**[下载](https://github.com/Seaony/Fanito/releases/latest)** &nbsp;·&nbsp; **[发版说明](docs/RELEASING.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
+1. 从[最新版本](https://github.com/Seaony/Fanito/releases/latest)下载 DMG，打开后把 `Fanito.app` 拖进「应用程序」。启动后在菜单栏里找它，默认不显示 Dock 图标。
+2. 点开 Fanito，回看最近 **10 分钟、30 分钟或 1 小时** 的温度曲线和风扇转速柱状图。鼠标停在图上就能看当时的读数，按 **⌘R** 立即刷新。
+3. 点面板底部的齿轮或按 **⌘,**，打开「设置 → 显示」。选一个常看的读数放进菜单栏，可以配上图标或小图表，也可以只看数字。
 
-</div>
+只看读数无需安装风扇控制服务。能读到哪些温度、功耗和转速数据，取决于 Mac 机型。具体采集方式见[数据源说明](docs/DATA_SOURCE_AUDIT.md)。
 
-<br>
+## 哪些信息值得常看
 
-## 适合你吗？
+| 位置 | 可以看到什么 |
+| --- | --- |
+| 菜单栏 | 风扇转速、整机功耗、温度三选一。温度取 CPU 和 GPU 中较高的可用读数。有多个风扇时，可以看最高、最低或平均转速。 |
+| 面板 | 对照 CPU、GPU、SSD 和电池的温度变化。下方的 CPU、内存、GPU、网络、存储和电源区块可以拖动排序，不常看的在「显示」里隐藏。 |
+| 通知 | 在「提醒」里设置 CPU 占用率、CPU 温度、内存使用率和启动卷使用率的阈值。读数连续 30 秒达到或超过阈值才会通知，还可以开启提示音和每 5 分钟重复提醒。 |
 
-风扇突然加速时，打开面板就能对照最近 10 分钟、30 分钟或 1 小时的温度和转速变化。把鼠标停在图表上，可以查看具体读数。
+在「通用」里可以切换浅色或深色外观、选择英语或简体中文、开启登录时启动，或把刷新间隔设为 0.3 到 5 秒。关掉实时显示读数的窗口后，Fanito 会放慢常规采样。
 
-- **查看系统状态**。面板有 CPU、内存、GPU、网络、存储和电源六个区块，可以拖动排序，也可以在设置里隐藏。
-- **选择菜单栏读数**。风扇转速、整机功耗和温度三选一，可搭配图标、小图表或只显示数值。温度取 CPU 和 GPU 中较高的可用读数。
-- **接收超限提醒**。CPU 占用率、内存使用率、启动卷使用率或 CPU 温度连续 30 秒达到或超过设定值时，Fanito 会发出通知。可选提示音和每 5 分钟重复提醒。
+## 想自己调节风扇时
 
-## 快速开始
+选「自动」就由 macOS 管理风扇。如果机型支持调速，在「设置 → 风扇」里安装控制服务即可自己调节。若 macOS 提示需要批准，请到「系统设置」的「登录项」里允许 Fanito。
 
-**1 · 安装。** 从 **[最新版本](https://github.com/Seaony/Fanito/releases/latest)** 下载 DMG，打开后把 `Fanito.app` 拖进「应用程序」。
+- **按温度调速。** 在面板里选「安静」「均衡」或「强冷」。想让风扇早一点加速，可以在「风扇」设置里拖动曲线上的控制点，也可以新建一个自定义预设。
+- **手动调速。** 多个风扇可以一起调，也可以分开调。滑块的 0% 对应各自的最低转速，风扇仍可能转动。可以设定 15 分钟、30 分钟或 1 小时后交还 macOS，也可以关闭倒计时。
 
-<sub>安装包同时支持 Apple 芯片和 Intel 芯片，需要 macOS 15 或更新版本。Fanito 通过 Sparkle 从 GitHub Releases 自动更新。</sub>
+即使把面板刷新间隔设为 5 秒，Fanito 仍会约每 2 秒根据当前温度和预设曲线计算一次目标转速。
 
-**2 · 打开面板。** 点菜单栏里的 Fanito 图标。鼠标停在图表或数值上能看到它的含义，按 **⌘R** 立即刷新。
+## 数据存在本机
 
-**3 · 按需设置。** 点面板底部的齿轮或按 **⌘,**。在「显示」里选择菜单栏读数和面板区块，在「提醒」里开启通知并设置阈值。
+Fanito 无需账号，不收集使用统计。设置保存在 macOS 偏好设置里。为方便重启后接着看图表，Fanito 约每分钟保存一次最近一小时的温度和风扇转速记录，退出时有变化会再保存。文件位于 `~/Library/Application Support/com.seaony.Fanito/thermal-history.json`。应用通过 [Sparkle](https://sparkle-project.org/) 从 GitHub Releases 检查和下载更新。
 
-**4 · 可选调速。** 只看读数无需安装控制服务。要调速，请在「设置 → 风扇」里安装控制服务。若 macOS 要求批准，在「系统设置」的「登录项」里允许 Fanito。
+在「设置 → 关于」里选择「导出诊断信息」，可以把文本文件存到指定位置。分享前请先检查内容，里面有电脑名称、应用和系统版本、处理器架构、CPU 与内存使用率、已挂载卷数和导出时间。
 
-## 功能
+## 构建与测试
 
-### 待在菜单栏里
-
-默认不显示 Dock 图标，需要时可以打开。面板从菜单栏图标下弹出。支持浅色和深色外观、英文和简体中文、登录时启动和应用内更新。
-
-### 风扇控制
-
-「自动」把风扇交给 macOS。「安静」「均衡」「强冷」按温度调速，可以在「风扇」设置里编辑曲线或新建一个自定义预设。手动模式可单独或同步调节风扇，0% 对应各自的最低转速。可以设定 15 分钟、30 分钟、1 小时后交还 macOS，或关闭倒计时。
-
-### 按需采样
-
-面板刷新间隔可设为 0.3 到 5 秒。无需显示实时读数时，常规采样会放慢。运行预设时，即使把刷新间隔设为 5 秒，Fanito 仍会约每 2 秒评估一次风扇曲线。
-
-### 数据从哪来
-
-Fanito 在本机读取系统计数器和硬件传感器。温度、风扇转速和功耗等数据依赖未公开的接口，部分 Mac 上可能读不到。采集方式和计算口径见 [数据源审计清单](docs/DATA_SOURCE_AUDIT.md)。
-
-## 隐私
-
-- 监控数据留在本机。Fanito 不需要账号，不收集使用统计。Sparkle 通过 GitHub Releases 检查和下载更新。
-- 设置保存在 macOS 偏好设置里。为了在重启后接续图表，Fanito 约每分钟保存一次最近一小时的温度和风扇转速记录，退出时有变动会再保存。文件位于 `~/Library/Application Support/com.seaony.Fanito/thermal-history.json`。
-- 在「设置 → 关于」手动导出的诊断报告包含电脑名称、应用和系统版本、处理器架构、CPU 与内存使用率、已挂载卷数和导出时间。你可以选择保存位置。
-
-## 构建与验证
-
-使用 Xcode 26.6 或更新版本。
+Fanito 用 SwiftUI 和 AppKit 开发。使用 Xcode 26.6 或更新版本构建。
 
 ```sh
 git clone https://github.com/Seaony/Fanito.git
@@ -72,24 +70,14 @@ xcodebuild -project Fanito.xcodeproj -scheme Fanito -configuration Debug \
   -derivedDataPath "$PWD/DerivedData" build
 ```
 
-在仓库根目录运行测试。控制器使用假服务和独立偏好域。独立脚本用假驱动验证多风扇限幅、回滚、断连、睡眠和退出，并报告控制服务的行覆盖率。见[关键行为覆盖清单](docs/testing/关键行为覆盖.md)。
+要运行 Debug 版，先退出已打开的 Fanito，再执行 `open DerivedData/Build/Products/Debug/Fanito.app`。
 
 ```sh
 xcodebuild test -project Fanito.xcodeproj -scheme Fanito -destination 'platform=macOS' \
-  -derivedDataPath "$PWD/DerivedData"
+  -derivedDataPath "$PWD/DerivedData" -enableCodeCoverage YES
 scripts/test-helper-shutdown.sh
 ```
 
-要运行 Debug 版，请先退出已打开的 Fanito，再执行 `open DerivedData/Build/Products/Debug/Fanito.app`。
+控制器测试使用假服务和独立的偏好域。控制服务测试用内存中的假驱动验证转速限制、回滚、断连、睡眠和退出，不改动真实硬件设置。
 
-发版流程见 [发版说明](docs/RELEASING.md)。
-
-## 致谢
-
-自动更新用的是 [Sparkle](https://sparkle-project.org/)。
-
----
-
-<div align="center">
-  <sub>Mac 现在怎么样，点一下就知道。</sub>
-</div>
+[关键行为覆盖清单](docs/testing/关键行为覆盖.md) · [发版说明](docs/RELEASING.md)

@@ -1,69 +1,67 @@
-<div align="center">
+<p align="center">
+  <a href="https://fanito.mameya.app/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/icon-512-dark.png">
+      <img src="docs/assets/icon-512.png" width="96" alt="Fanito">
+    </picture>
+  </a>
+</p>
 
-<a href="https://github.com/Seaony/Fanito/releases/latest"><img src="Fanito/AppIcon.icon/Assets/AppIcon-light.png" width="112" alt="Fanito"></a>
+<h1 align="center">Fanito</h1>
 
-# Fanito
+<p align="center">
+  <strong>See when your Mac heats up and how its fans respond.</strong><br>
+  Compare temperatures and fan speeds from the menu bar. On supported Macs, tune the fan curves yourself.
+</p>
 
-### Your Mac, at a glance.
+<p align="center">
+  <a href="https://github.com/Seaony/Fanito/releases/latest"><strong>Download for Mac</strong></a> ·
+  <a href="https://fanito.mameya.app/">Website</a> ·
+  <a href="README.zh-CN.md">简体中文</a><br>
+  <sub>macOS 15 or later · Apple silicon and Intel · Signed and notarized</sub>
+</p>
 
-**Check temperatures, fan speeds and power draw from the menu bar.**<br>
-On supported Macs, use a temperature curve to adjust fan speed or leave control to macOS.
+<p align="center">
+  <img src="docs/assets/promo/fanito-demo.gif" width="400" alt="Fanito panel showing fan speeds, temperature history and system load over time">
+  <br><sub>Menu bar panel with sample readings</sub>
+</p>
 
-![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?logo=apple&logoColor=white) ![Swift 5](https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white) ![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-0A84FF?logo=swift&logoColor=white)
+## Your first look
 
-**[Download](https://github.com/Seaony/Fanito/releases/latest)** &nbsp;·&nbsp; **[Releasing](docs/RELEASING.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
+1. Open the DMG from the [latest release](https://github.com/Seaony/Fanito/releases/latest), drag `Fanito.app` into Applications and launch it. Look in the menu bar. The Dock icon is off by default.
+2. Click Fanito and choose **10 min**, **30 min** or **1 h**. Follow the temperature lines and fan speed bars over the same period. Hover over either chart for readings or press **⌘R** to refresh.
+3. Click the gear or press **⌘,** to open **Settings → Display**. Pick one reading for the menu bar and choose an icon, a small graph or just the number.
 
-</div>
+Monitoring works without the fan control service. Temperature, power and fan speed readings vary by Mac. See [how Fanito measures them](docs/DATA_SOURCE_AUDIT.md) (in Chinese).
 
-<br>
+## What to keep in view
 
-## Is Fanito for you?
+| Where | What you can see |
+| --- | --- |
+| Menu bar | Fan speed, system power draw or the higher of the available CPU and GPU temperatures. On Macs with multiple fans, show the fastest, slowest or average speed. |
+| Panel | Compare CPU, GPU, SSD and battery temperatures. Drag the CPU, memory, GPU, network, storage and power blocks into place. Hide unused blocks in **Display**. |
+| Notifications | In **Alerts**, set limits for CPU usage, CPU temperature, memory usage and startup disk usage. A reading must stay at or above its limit for 30 seconds. Sound and five-minute reminders are optional. |
 
-When the fans speed up, open the panel to compare temperatures and fan speeds over the last 10 minutes, 30 minutes or 1 hour. Hover over a chart to see the readings.
+In **General**, choose light or dark mode, switch between English and Simplified Chinese, launch at login or set the refresh interval from 0.3 to 5 seconds. Fanito slows routine sampling when live views are closed.
 
-- **Monitor your Mac.** Drag the CPU, memory, GPU, network, storage and power blocks to rearrange them. Hide any you don't need in Settings.
-- **Choose one menu bar reading.** Show fan speed, system power draw or temperature on its own, with an icon or with a graph. Temperature shows the higher of the available CPU and GPU readings.
-- **Get alerts.** Fanito can notify you when CPU usage, memory usage, startup volume usage or CPU temperature stays at or above your limit for 30 seconds. You can add sound and repeat the alert every five minutes.
+## Fan control on supported Macs
 
-## Quick start
+Choose **Auto** to let macOS run the fans. To change fan speeds yourself, install the control service in **Settings → Fans**. If macOS requests approval, enable Fanito under **Login Items** in System Settings.
 
-**1 · Install.** Download the DMG from the **[latest release](https://github.com/Seaony/Fanito/releases/latest)**, open it and drag `Fanito.app` into Applications.
+- **Temperature curves.** Choose **Quiet**, **Balanced** or **Strong Cooling** in the panel. In **Fans**, drag points on a curve to change how quickly the fans speed up as temperatures rise. You can also create one custom preset.
+- **Manual control.** Adjust fans together or separately. Each slider starts at the fan’s minimum speed, so 0% can still mean the fan is spinning. Set a timer to return control to macOS after 15 minutes, 30 minutes or an hour, or leave the timer off.
 
-<sub>Builds are universal (Apple silicon and Intel) and need macOS 15 or later. Fanito updates itself from GitHub Releases through Sparkle.</sub>
+Fanito checks the active curve roughly every two seconds, even with a five-second panel refresh interval.
 
-**2 · Open the panel.** Click Fanito in the menu bar. Hover over a chart or a number to see what it means. Press **⌘R** to refresh.
+## What stays on your Mac
 
-**3 · Set it up.** Click the gear at the bottom of the panel or press **⌘,**. Choose your menu bar reading and panel blocks in **Display**. Enable notifications and set limits in **Alerts**.
+Fanito needs no account and collects no usage analytics. It stores preferences in macOS user defaults. To restore charts after a restart, it saves the last hour of temperature and fan readings about once a minute and on quit in `~/Library/Application Support/com.seaony.Fanito/thermal-history.json`. [Sparkle](https://sparkle-project.org/) checks for and downloads updates from GitHub Releases.
 
-**4 · Optional fan control.** Monitoring works without the control service. To adjust fan speeds, install the service in **Settings → Fans**. If macOS asks for approval, allow Fanito under **Login Items** in System Settings.
-
-## What it does
-
-### Lives in the menu bar
-
-No Dock icon unless you turn it on. The panel opens under the menu bar icon. Light and dark appearance, English and Simplified Chinese, launch at login and in-app updates.
-
-### Fan control
-
-Choose **Auto** to let macOS manage the fans. **Quiet**, **Balanced** and **Strong Cooling** adjust fan speeds based on temperature. Edit their curves or create one custom preset in **Fans** settings. In **Manual** mode, adjust fans together or individually. Each fan's 0% setting corresponds to its minimum speed. You can hand control back to macOS after 15 minutes, 30 minutes or an hour, or turn off the timer.
-
-### Sampling
-
-Set the panel refresh interval from 0.3 to 5 seconds. Routine sampling slows down when no live views are open. While a preset is active, Fanito evaluates the fan curve roughly every 2 seconds even if you choose a 5-second refresh interval.
-
-### Where the numbers come from
-
-Fanito reads system counters and hardware sensors on your Mac. Some readings, including temperatures, fan speed and power draw, depend on undocumented interfaces and may be missing on some models. The [data source audit](docs/DATA_SOURCE_AUDIT.md) (in Chinese) explains how readings are collected and calculated.
-
-## Privacy
-
-- Monitoring data stays on your Mac. Fanito requires no account and collects no usage analytics. Sparkle checks for and downloads updates from GitHub Releases.
-- Fanito stores settings in macOS user defaults. About once a minute and on quit, it saves the last hour of temperature and fan readings to `~/Library/Application Support/com.seaony.Fanito/thermal-history.json` so charts can resume after a restart.
-- If you export a diagnostics report from **Settings → About**, it includes the computer name, app and system versions, processor architecture, CPU and memory usage, mounted volume count and export time. You choose where to save it.
+**Settings → About → Export diagnostics** saves a text file where you choose. Review it before sharing. It includes your computer name, app and macOS versions, processor architecture, CPU and memory usage, mounted volume count and export time.
 
 ## Build and test
 
-Use Xcode 26.6 or later.
+Use Xcode 26.6 or later. Fanito uses SwiftUI and AppKit.
 
 ```sh
 git clone https://github.com/Seaony/Fanito.git
@@ -72,24 +70,14 @@ xcodebuild -project Fanito.xcodeproj -scheme Fanito -configuration Debug \
   -derivedDataPath "$PWD/DerivedData" build
 ```
 
-Run the tests from the repository root. Controller tests use a fake service and isolated preferences. The separate driver suite checks fan limits, rollback, disconnects, sleep and shutdown, and reports coverage for the helper. See the [critical behavior checklist (Chinese)](docs/testing/关键行为覆盖.md).
+Quit any running copy before launching the Debug build with `open DerivedData/Build/Products/Debug/Fanito.app`.
 
 ```sh
 xcodebuild test -project Fanito.xcodeproj -scheme Fanito -destination 'platform=macOS' \
-  -derivedDataPath "$PWD/DerivedData"
+  -derivedDataPath "$PWD/DerivedData" -enableCodeCoverage YES
 scripts/test-helper-shutdown.sh
 ```
 
-To launch the Debug build, quit any running copy of Fanito and run `open DerivedData/Build/Products/Debug/Fanito.app`.
+Controller tests use a fake service and isolated preferences. The helper suite uses an in-memory driver to test speed limits, rollback, disconnects, sleep and shutdown without changing hardware settings.
 
-See [docs/RELEASING.md](docs/RELEASING.md) for releases.
-
-## Acknowledgements
-
-Updates use [Sparkle](https://sparkle-project.org/).
-
----
-
-<div align="center">
-  <sub>How your Mac is doing, one click away.</sub>
-</div>
+[Behavior checklist](docs/testing/关键行为覆盖.md) · [Release guide](docs/RELEASING.md) (both in Chinese)
