@@ -66,6 +66,7 @@ final class FanServiceManager: FanServiceControlling {
     // MARK: 更新后重新注册
 
     private static let registeredPathKey = "fan.service.registeredPath"
+    private static let registeredBuildKey = "fan.service.registeredBuild"
 
     /// 当前 App 的构建号。
     static var currentBuild: String {
@@ -77,13 +78,16 @@ final class FanServiceManager: FanServiceControlling {
     func needsReRegistration(runningBuild: String?) -> Bool {
         // 服务读不到构建号时报 "unknown"，没有可比的信息，不据此重装
         if let runningBuild, runningBuild != "unknown", runningBuild != Self.currentBuild { return true }
-        let savedPath = defaults.string(forKey: Self.registeredPathKey)
-        return savedPath != nil && savedPath != Bundle.main.bundlePath
+        guard let savedPath = defaults.string(forKey: Self.registeredPathKey) else { return false }
+        if savedPath != Bundle.main.bundlePath { return true }
+        // 只有连接中断、拿不到回复时才查注册记录。旧版只存路径，也要能恢复一次。
+        return runningBuild == nil && defaults.string(forKey: Self.registeredBuildKey) != Self.currentBuild
     }
 
     /// 记下当前这份 App 已经对应了正在跑的服务。
     func markCurrentBundleRegistered() {
         defaults.set(Bundle.main.bundlePath, forKey: Self.registeredPathKey)
+        defaults.set(Self.currentBuild, forKey: Self.registeredBuildKey)
     }
 
     /// 注销再注册。launchd 要稍等片刻才会清掉旧的提交，之后才能用同一个标签重新注册。

@@ -1,6 +1,12 @@
 import Foundation
 import IOKit
 
+// 模拟升级替换旧 App，启动后再读原签名会失败。
+enum OwnCodeSignature {
+    static var team: String?
+    static func teamIdentifier() -> String? { team }
+}
+
 // 只在服务的硬件队列里操作，测试等待回调或同步退出后再读结果。
 private final class FakeStore: SMCKeyStore {
     var modes: [UInt8]
@@ -120,11 +126,25 @@ private enum HelperShutdownTests {
 
     static func main() {
         let tests = [
-            testReconnect, testRejectedBatches, testLimits, testPartialFailure, testRefusedRelease,
+            testSignatureAtLaunch, testReconnect, testRejectedBatches, testLimits, testPartialFailure, testRefusedRelease,
             testStuckForceTest, testLegacyMask, testDisconnect, testSleepAndWake, testShutdown,
         ]
         for test in tests { test() }
         print("控制服务假驱动测试通过，共 \(tests.count) 组场景")
+    }
+
+    private static func testSignatureAtLaunch() {
+        OwnCodeSignature.team = "TESTTEAM01"
+        let service = FakeStore().service()
+        OwnCodeSignature.team = nil
+        let listener = NSXPCListener.anonymous()
+        let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
+        defer { connection.invalidate() }
+        check(service.listener(listener, shouldAcceptNewConnection: connection), "覆盖更新后仍应能设置原团队的签名要求")
+        let unsigned = FakeStore().service()
+        let rejected = NSXPCConnection(listenerEndpoint: listener.endpoint)
+        defer { rejected.invalidate() }
+        check(!unsigned.listener(listener, shouldAcceptNewConnection: rejected), "启动时没有签名团队应拒绝连接")
     }
 
     private static func testReconnect() {

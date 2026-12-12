@@ -48,6 +48,8 @@ In **General**, choose light or dark mode, switch between English and Simplified
 
 Choose **Auto** to let macOS run the fans. To change fan speeds yourself, install the control service in **Settings → Fans**. If macOS requests approval, enable Fanito under **Login Items** in System Settings.
 
+If the previous service is enabled but refuses the connection after an update, Fanito tries to register the new service once. If the service remains unavailable, click **Reinstall** in **Settings → Fans**.
+
 - **Temperature curves.** Choose **Quiet**, **Balanced** or **Strong Cooling** in the panel. In **Fans**, drag points on a curve to change how quickly the fans speed up as temperatures rise. You can also create one custom preset.
 - **Manual control.** Adjust fans together or separately. Each slider starts at the fan’s minimum speed, so 0% can still mean the fan is spinning. Set a timer to return control to macOS after 15 minutes, 30 minutes or an hour, or leave the timer off.
 

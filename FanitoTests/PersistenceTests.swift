@@ -56,6 +56,18 @@ final class PersistenceTests: XCTestCase {
         XCTAssertTrue(manager.needsReRegistration(runningBuild: "unknown"))
     }
 
+    func testInterruptedServiceUsesRegistrationHistoryOnlyWhenBuildIsMissing() {
+        let manager = FanServiceManager(defaults: defaults)
+        defaults.set(Bundle.main.bundlePath, forKey: "fan.service.registeredPath")
+        XCTAssertTrue(manager.needsReRegistration(runningBuild: nil), "旧版只记录了路径")
+        XCTAssertFalse(manager.needsReRegistration(runningBuild: FanServiceManager.currentBuild))
+        manager.markCurrentBundleRegistered()
+        XCTAssertFalse(manager.needsReRegistration(runningBuild: nil))
+        defaults.set("previous", forKey: "fan.service.registeredBuild")
+        XCTAssertTrue(manager.needsReRegistration(runningBuild: nil))
+        XCTAssertFalse(manager.needsReRegistration(runningBuild: FanServiceManager.currentBuild))
+    }
+
     func testInstalledUpgradeClearsOldUpdateHintAndUsesNumericVersionOrdering() {
         XCTAssertEqual(UpdateController.pendingVersion("1.10.0", installed: "1.9.5"), "1.10.0")
         XCTAssertNil(UpdateController.pendingVersion("1.10.0", installed: "1.10.0"))

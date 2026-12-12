@@ -1357,34 +1357,36 @@ final class FanController: ObservableObject {
         let client = helper
         Task { [weak self] in
             var build: String?
-            var failure: String?
+            var failure: Error?
             do {
                 build = try await client.runningBuild()
             } catch {
-                failure = (error as? HelperClientError)?.userMessage ?? error.localizedDescription
+                failure = error
             }
             self?.finishVerifying(build: build, failure: failure)
         }
     }
 
-    private func finishVerifying(build: String?, failure: String?) {
+    private func finishVerifying(build: String?, failure: Error?) {
         isVerifyingService = false
-        if let failure {
-            serviceState = .unavailable(failure)
-            return
-        }
-        // App 更新或换位置后，旧版服务进程还在跑，重新注册一次换成新版（每次启动最多一次）
-        if !serviceMigrationAttempted, serviceManager.needsReRegistration(runningBuild: build) {
+        // 覆盖更新后旧服务可能在回复版本前拒绝连接。只对这种中断和正常回复检查迁移。
+        let underlying = (failure as? HelperClientError)?.underlying
+        let interrupted = underlying?.domain == NSCocoaErrorDomain && underlying?.code == NSXPCConnectionInterrupted
+        if !serviceMigrationAttempted, failure == nil || interrupted,
+           serviceManager.needsReRegistration(runningBuild: build) {
             serviceMigrationAttempted = true
             serviceState = .checking
             isVerifyingService = true
             Task { [weak self] in
                 guard let self else { return }
                 var failure: String?
-                do {
-                    try await serviceManager.reRegister()
-                } catch {
-                    failure = Self.describe(error, FanitoLocalization.string("Couldn't update the fan control service:"))
+                // 查询版本期间用户可能已在系统设置里停用服务。
+                if serviceManager.refresh() == .enabled {
+                    do {
+                        try await serviceManager.reRegister()
+                    } catch {
+                        failure = Self.describe(error, FanitoLocalization.string("Couldn't update the fan control service:"))
+                    }
                 }
                 isVerifyingService = false
                 if let failure {
@@ -1393,6 +1395,10 @@ final class FanController: ObservableObject {
                 }
                 refreshServiceStatus()
             }
+            return
+        }
+        if let failure {
+            serviceState = .unavailable(failure.localizedDescription)
             return
         }
         serviceManager.markCurrentBundleRegistered()

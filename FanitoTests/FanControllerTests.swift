@@ -135,16 +135,65 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(helper.writes, [[0: 3100, 1: 3100]])
     }
 
+    func testInterruptedOldServiceMigratesBeforeRestoringTargets() async throws {
+        defaults.set("manual", forKey: FanPreferenceKey.lastMode)
+        service.needsUpdate = true
+        helper.buildError = FakeFailure.interrupted
+        service.onReRegister = { [helper] in helper?.buildError = nil }
+        let controller = makeController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        try await waitUntil { controller.serviceState != .checking }
+        XCTAssertEqual(service.reRegistrations, 1)
+        XCTAssertEqual(controller.serviceState, .ready)
+        try await waitUntil { controller.activeMode == .manual }
+        XCTAssertEqual(helper.writes, [[0: 3100, 1: 3100]])
+    }
+
+    func testInterruptedMigrationDoesNotLoop() async throws {
+        service.needsUpdate = true
+        helper.buildError = FakeFailure.interrupted
+        let controller = makeController()
+        try await waitUntil { controller.serviceState != .checking }
+        controller.refreshServiceStatus()
+        try await waitUntil { controller.serviceState != .checking }
+        XCTAssertEqual(service.reRegistrations, 1)
+        guard case .unavailable = controller.serviceState else { return XCTFail("应保留重装入口") }
+        XCTAssertTrue(helper.writes.isEmpty)
+    }
+
+    func testInterruptionAfterServiceDisabledDoesNotReinstall() async throws {
+        service.needsUpdate = true
+        helper.buildError = FakeFailure.interrupted
+        let gate = Gate()
+        helper.buildGate = gate
+        let controller = makeController()
+        service.status = .requiresApproval
+        gate.open()
+        try await waitUntil { controller.serviceState != .checking }
+        XCTAssertEqual(service.reRegistrations, 0)
+        XCTAssertEqual(controller.serviceState, .requiresApproval)
+    }
+
+    func testServiceTimeoutDoesNotTriggerMigration() async throws {
+        service.needsUpdate = true
+        helper.buildError = HelperClientError(message: "timeout", isConnectionFailure: true, isTimeout: true)
+        let controller = makeController()
+        try await waitUntil { controller.serviceState != .checking }
+        XCTAssertEqual(service.reRegistrations, 0)
+        guard case .unavailable = controller.serviceState else { return XCTFail("应显示超时") }
+    }
+
     func testDisconnectedServiceReinstallsAndReappliesTarget() async throws {
         let controller = try await makeReadyController()
         try await engage(controller, .builtIn(.strong))
-        helper.buildError = HelperClientError(message: "offline", isConnectionFailure: true)
+        helper.buildError = FakeFailure.interrupted
         helper.onConnectionReset?()
         try await waitUntil {
             if case .unavailable = controller.serviceState { return true }
             return false
         }
         XCTAssertEqual(helper.writes.count, 1)
+        XCTAssertEqual(service.reRegistrations, 0)
         helper.buildError = nil
         controller.installService()
         try await waitUntil { helper.writes.count == 2 && !controller.isApplying }

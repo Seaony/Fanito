@@ -19,6 +19,8 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
     private var isSystemSleeping = false
     private var isShuttingDown = false
     private let launchBuild: String
+    // 覆盖更新后旧可执行文件可能已被移走，必须在启动时读取自己的签名。
+    private let clientRequirement = FanitoHelperService.clientRequirementText(teamID: OwnCodeSignature.teamIdentifier())
 
     init(
         makeDriver: @escaping (UnlockAbort) throws -> FanHardwareDriver = { try FanHardwareDriver(abort: $0) },
@@ -84,10 +86,12 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
         _ listener: NSXPCListener,
         shouldAcceptNewConnection connection: NSXPCConnection
     ) -> Bool {
-        guard Self.isAuthorizedClient(connection) else {
+        guard let clientRequirement else {
             Self.log.error("Rejected XPC client pid \(connection.processIdentifier)")
             return false
         }
+        // 每条消息仍由系统按 audit token 校验，不能只检查连接时的 PID。
+        connection.setCodeSigningRequirement(clientRequirement)
         let identity = ObjectIdentifier(connection)
         connection.exportedInterface = NSXPCInterface(with: FanitoHelperProtocol.self)
         connection.exportedObject = self
@@ -221,24 +225,8 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, FanitoHelperPr
     }
 
     /// 只允许与服务自己同一个团队签名的 Fanito App 连接。
-    /// 团队 ID 取自服务自己的签名，开发签名和 Developer ID 构建都能对上，
-    /// 也不会放过没有团队 ID 的未签名 / ad-hoc 客户端。
-    ///
-    /// 校验绑定的是连接的 audit token，不是 PID：PID 可能被回收，
-    /// 或在攻击者建立连接后被 exec 成一个已签名的程序。
-    private static func isAuthorizedClient(_ connection: NSXPCConnection) -> Bool {
-        guard let text = clientRequirementText() else { return false }
-        // 系统会对每条收到的消息按 audit token 强制该要求，进程被替换也会被拒。
-        connection.setCodeSigningRequirement(text)
-        return true
-    }
-
-    private static func clientRequirementText() -> String? {
-        clientRequirementText(teamID: OwnCodeSignature.teamIdentifier())
-    }
-
     /// 未签名或 ad-hoc 的服务没有团队，此时不信任任何客户端。
-    static func clientRequirementText(teamID: String?) -> String? {
+    private static func clientRequirementText(teamID: String?) -> String? {
         guard let teamID, !teamID.isEmpty else { return nil }
         return "anchor apple generic and identifier \"\(FanitoService.appBundleID)\" " +
             "and certificate leaf[subject.OU] = \"\(teamID)\""

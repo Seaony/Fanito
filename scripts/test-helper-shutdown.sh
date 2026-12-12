@@ -17,7 +17,7 @@ EOF
 xcrun swiftc -profile-generate -profile-coverage-mapping \
     -import-objc-header FanitoHelper/AppleSMC.h "$work/stubs.o" \
     FanControlShared/{FanitoHelperProtocol,FanitoService,HelperControlFailure}.swift \
-    FanitoHelper/{FanHardwareDriver,FanitoHelperService,OwnCodeSignature}.swift \
+    FanitoHelper/{FanHardwareDriver,FanitoHelperService}.swift \
     scripts/tests/HelperShutdownTests.swift -o "$work/test"
 LLVM_PROFILE_FILE="$work/test.profraw" "$work/test"
 

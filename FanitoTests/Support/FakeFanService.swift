@@ -117,6 +117,7 @@ final class FakeServiceManager: FanServiceControlling {
     var registrationResult: FanServiceRegistration = .enabled
     var registrationError: Error?
     var needsUpdate = false
+    var onReRegister: (() -> Void)?
     private(set) var openedSettings = false
     private(set) var reRegistrations = 0
 
@@ -131,11 +132,17 @@ final class FakeServiceManager: FanServiceControlling {
     func reRegister() async throws {
         reRegistrations += 1
         try register()
+        onReRegister?()
     }
 }
 
 /// 服务回复的几种失败。
 nonisolated enum FakeFailure {
+    static var interrupted: Error {
+        HelperClientError(message: "interrupted", isConnectionFailure: true,
+                          underlying: NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionInterrupted))
+    }
+
     /// 普通的 SMC 写入失败（不是锁定）。
     static var smc: Error {
         HelperClientError(message: HelperControlFailure(
