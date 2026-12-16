@@ -85,6 +85,21 @@ actor SystemSampler {
     private static let m3GPUKeyCodes: [UInt32] = [
         "Tf14", "Tf18", "Tf19", "Tf1A", "Tf24", "Tf28", "Tf29", "Tf2A",
     ].compactMap(SMCSensorReader.fourCharacterCode)
+    /// M1 / M1 Pro / Max / Ultra：HID 没有 MTR 温度服务，只能读 SMC（性能核 + 能效核 / GPU 簇）
+    private static let m1CPUKeyCodes: [UInt32] = [
+        "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0T", "Tp0X", "Tp0b",
+    ].compactMap(SMCSensorReader.fourCharacterCode)
+    private static let m1GPUKeyCodes: [UInt32] = [
+        "Tg05", "Tg0D", "Tg0L", "Tg0T",
+    ].compactMap(SMCSensorReader.fourCharacterCode)
+    /// M2 系列的键名和 M1 部分重叠，M1 键读不到时再试
+    private static let m2CPUKeyCodes: [UInt32] = [
+        "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0X", "Tp0b", "Tp0f", "Tp0j",
+        "Tp1h", "Tp1t", "Tp1p", "Tp1l",
+    ].compactMap(SMCSensorReader.fourCharacterCode)
+    private static let m2GPUKeyCodes: [UInt32] = [
+        "Tg0f", "Tg0j",
+    ].compactMap(SMCSensorReader.fourCharacterCode)
     private static let intelCoreKeyCodes: [UInt32] = (0..<10).compactMap {
         SMCSensorReader.fourCharacterCode("TC\($0)C")
     }
@@ -705,6 +720,17 @@ actor SystemSampler {
         }
         if gpu == nil, hostIdentity?.isM3 == true {
             gpu = averageSMCTemperatures(keyCodes: Self.m3GPUKeyCodes)
+        }
+
+        if let identity = hostIdentity, !identity.isIntel, !identity.isM3 {
+            if cpu == nil {
+                cpu = averageSMCTemperatures(keyCodes: Self.m1CPUKeyCodes)
+                    ?? averageSMCTemperatures(keyCodes: Self.m2CPUKeyCodes)
+            }
+            if gpu == nil {
+                gpu = averageSMCTemperatures(keyCodes: Self.m1GPUKeyCodes)
+                    ?? averageSMCTemperatures(keyCodes: Self.m2GPUKeyCodes)
+            }
         }
 
         if hostIdentity?.isIntel == true {
