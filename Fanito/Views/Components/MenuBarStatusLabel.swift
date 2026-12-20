@@ -193,7 +193,8 @@ final class MenuBarStrip: NSImageView {
                 let total = ram ? Int64(clamping: memory.totalBytes) : volume?.totalBytes ?? 0
                 let used = ram ? Int64(clamping: memory.usedBytes) : volume?.usedBytes ?? 0
                 let mode = ram ? settings?.memory ?? .used : settings?.storage ?? .available
-                if mode == .percent { reserve = "00%" }
+                // 容量会抹掉末尾的 0（26 GB 和 26.2 GB），按三位有效数字的常见读数留位。
+                reserve = mode == .percent ? "00%" : "00.0 GB"
                 // 读不到时也留着图位和留位，只是不画占用，不能画成 0% 冒充读数
                 let fraction = total > 0 ? Double(used) / Double(total) : nil
                 if let fraction {

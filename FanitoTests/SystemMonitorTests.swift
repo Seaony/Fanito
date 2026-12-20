@@ -471,6 +471,39 @@ final class SystemMonitorTests: XCTestCase {
         XCTAssertEqual(Set(widths).count, 1, "读不到时整条宽度变了：\(widths)")
     }
 
+    func testMenuCapacityWidthStaysTheSameWhenDecimalsChange() async throws {
+        // issue #7：26.0 GB 抹成「26 GB」，和 26.2 GB 来回切时整条变宽变窄，挤动左边的图标。
+        let settings = MenuBarPreferences(defaults)
+        let gib = 1_073_741_824.0
+        func snapshot(_ seconds: Double, usedGiB: Double, availableGB: Int64) -> SystemSnapshot {
+            var s = sample(seconds)
+            s.memory = MemoryUsage(totalBytes: UInt64(128 * gib), usedBytes: UInt64(usedGiB * gib))
+            s.volumes = [VolumeUsage(mountPath: "/", format: "apfs", totalBytes: 2_000_000_000_000,
+                                     availableBytes: availableGB)]
+            return s
+        }
+        let cases = [
+            (snapshot(0, usedGiB: 26, availableGB: 26_000_000_000), ["26 GB", "26 GB"]),
+            (snapshot(1, usedGiB: 26.2, availableGB: 26_200_000_000), ["26.2 GB", "26.2 GB"]),
+            (snapshot(2, usedGiB: 9.87, availableGB: 9_900_000_000), ["9.87 GB", "9.9 GB"]),
+            (snapshot(3, usedGiB: 101, availableGB: 257_000_000_000), ["101 GB", "257 GB"]),
+        ]
+        start(ScriptedSampler(cases.map(\.0)))
+
+        var widths: [CGFloat] = []
+        for (snapshot, values) in cases {
+            try await waitUntil { self.monitor.snapshot.date == snapshot.date }
+            let items = [MenuBarValue.memory, .storage].map {
+                MenuBarStrip.Item($0, style: .graphValue, fanValue: .fastest, monitor: monitor,
+                                  language: .english, settings: settings)
+            }
+            XCTAssertEqual(items.map(\.value), values)
+            widths.append(try XCTUnwrap(MenuBarStrip(items: items, playsFan: false).image?.size.width))
+            monitor.refresh()
+        }
+        XCTAssertEqual(Set(widths).count, 1, "小数位变化时整条宽度变了：\(widths)")
+    }
+
     func testStackedNetworkStyleRestoresAndReadsUploadFirst() async throws {
         var snapshot = sample(0, cpu: 42)
         snapshot.network = NetworkUsage(downloadBytesPerSecond: 2_000_000, uploadBytesPerSecond: 91_000, isAvailable: true)
