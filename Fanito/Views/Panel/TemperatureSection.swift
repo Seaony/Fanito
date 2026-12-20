@@ -253,7 +253,12 @@ final class TemperatureSection: NSView {
     override var isFlipped: Bool { true }
 
     private let monitor: SystemMonitor
-    private var range = TemperatureRange.tenMinutes
+    private static let rangeDefaultsKey = "temperatureRange"
+
+    private var range: TemperatureRange = {
+        let stored = UserDefaults.standard.double(forKey: rangeDefaultsKey)
+        return TemperatureRange(rawValue: stored) ?? .tenMinutes
+    }()
     private static let axisWidth: CGFloat = 30
     private static let plotHeight: CGFloat = 88
     private static let fanColumnCount = 48
@@ -321,6 +326,7 @@ final class TemperatureSection: NSView {
             guard let self else { return }
             let option = TemperatureRange.allCases[index]
             guard option != range else { return }
+            UserDefaults.standard.set(option.rawValue, forKey: Self.rangeDefaultsKey)
             range = option
             revision = nil
             refresh(active: true)
