@@ -182,6 +182,7 @@ final class SystemBlockView: NSView {
         clearHover()
         guard let bitmap = bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
         lifted = true
+        (chart as? PowerFlowGraphic)?.showBitmap()
         cacheDisplay(in: bounds, to: bitmap)
         lifted = false
         let image = NSImage(size: bounds.size)

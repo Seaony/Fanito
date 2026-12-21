@@ -40,8 +40,20 @@ final class PowerFlowGraphicTests: XCTestCase {
         let power = Self.charging
         graphic.update(power: power, cursor: nil, active: true, tip: tip)
         XCTAssertEqual(graphic.isAnimating, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        graphic.updateLayer()
+        if graphic.isAnimating, MTLCreateSystemDefaultDevice() != nil {
+            XCTAssertTrue(graphic.layer?.sublayers?.contains { $0 is CAMetalLayer } == true,
+                          "播放时应由 Metal 显示，不能逐帧用 CPU 生成位图")
+            XCTAssertNil(graphic.layer?.contents)
+        } else {
+            XCTAssertNotNil(graphic.layer?.contents)
+        }
         graphic.update(power: power, cursor: nil, active: false, tip: tip)
         XCTAssertFalse(graphic.isAnimating)
+        // 关闭之前已排队的重画不能再生成一张位图。
+        graphic.updateLayer()
+        XCTAssertFalse(graphic.layer?.sublayers?.contains { $0 is CAMetalLayer } == true)
+        XCTAssertNil(graphic.layer?.contents)
         graphic.update(power: power, cursor: nil, active: true, tip: tip)
         // 显示链接强引用视图，离开窗口必须停掉
         graphic.removeFromSuperview()
@@ -56,7 +68,7 @@ final class PowerFlowGraphicTests: XCTestCase {
             graphic.appearance = NSAppearance(named: name)
             for power in states {
                 for cursor in [nil, CGPoint(x: 150, y: 6), CGPoint(x: 40, y: 40)] {
-                    graphic.update(power: power, cursor: cursor, active: false, tip: tip)
+                    graphic.update(power: power, cursor: cursor, active: true, tip: tip)
                     graphic.updateLayer()
                     XCTAssertNotNil(graphic.layer?.contents)
                 }

@@ -20,7 +20,7 @@ final class PowerFlowGraphic: NSView {
         NumericLabel(font: .fanitoDigits(ofSize: index == 1 ? 11 : 10, weight: index == 1 ? .bold : .semibold))
     }
     private var state = FlowState()
-    private var wantsAnimation = false
+    private var active = false
     private var link: CADisplayLink?
     private var lastTick: CFTimeInterval?
     private var pendingTime = 0.0
@@ -29,7 +29,8 @@ final class PowerFlowGraphic: NSView {
     private var phases: [String: Double] = [:]
     private var tilt: Double?
     private var tiltVelocity = 0.0
-    private var canvas: CGContext?
+    private var metal: CAMetalLayer?
+    private var scene = PowerFlowFrame()
     private var projection: DiskProjection?
     /// 鼠标位置（本视图坐标）。上下移动改变观察倾角，所以每次移动都要传进来，不等悬停格子变化
     var pointer: CGPoint? {
@@ -96,10 +97,10 @@ final class PowerFlowGraphic: NSView {
         let size = plug.image?.size ?? .zero
         plug.frame = NSRect(x: 19 - size.width / 2, y: 39 - Self.frameInBlock.minY - size.height / 2,
                             width: size.width, height: size.height)
-        wantsAnimation = active && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        self.active = active
         syncLink()
         if !active {
-            canvas = nil
+            scene = PowerFlowFrame()
             projection = nil
             layer?.contents = nil
             tip.removeFromSuperview()
@@ -119,10 +120,9 @@ final class PowerFlowGraphic: NSView {
     // MARK: - 逐帧驱动
 
     private func syncLink() {
-        let run = wantsAnimation && window != nil
+        let run = active && window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if run, link == nil {
             let link = displayLink(target: self, selector: #selector(tick(_:)))
-            // 几千条发光细线都在 CPU 上光栅化，60 帧要占单核两三成；30 帧减半，有拖尾也看不出顿挫
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 30, preferred: 30)
             link.add(to: .main, forMode: .common)
             self.link = link
@@ -131,6 +131,8 @@ final class PowerFlowGraphic: NSView {
             // 显示链接会强引用 target，不在窗口里或停下时必须作废，否则视图永远不释放
             link.invalidate()
             self.link = nil
+            metal?.removeFromSuperlayer()
+            metal = nil
         }
     }
 
@@ -141,34 +143,55 @@ final class PowerFlowGraphic: NSView {
         needsDisplay = true
     }
 
-    // 不走 draw(_:)：系统会先把几千条描边录成显示列表再回放，每帧多花一倍多的 CPU。直接画进自己的位图交给图层
     override var wantsUpdateLayer: Bool { true }
 
     override func updateLayer() {
+        guard active, let layer, !bounds.isEmpty else { return }
         let dt = pendingTime
         pendingTime = 0
-        let scale = window?.backingScaleFactor ?? 2
-        let size = CGSize(width: bounds.width, height: bounds.height + 2 * Self.overflow)
-        let width = Int((size.width * scale).rounded())
-        let height = Int((size.height * scale).rounded())
-        if canvas?.width != width || canvas?.height != height {
-            canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                               bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        }
-        guard let ctx = canvas, let layer else { return }
-        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
-        ctx.saveGState()
-        // 位图原点在左下，翻成区块坐标（左上原点）
-        ctx.translateBy(x: 0, y: CGFloat(height))
-        ctx.scaleBy(x: scale, y: -scale)
-        ctx.translateBy(x: 0, y: Self.overflow - Self.frameInBlock.minY)
+        scene.marks.removeAll(keepingCapacity: true)
+        scene.points.removeAll(keepingCapacity: true)
+        scene.batches.removeAll(keepingCapacity: true)
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            drawScene(ctx, Style(dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua), dt: dt)
+            drawScene(Style(dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua), dt: dt)
         }
-        ctx.restoreGState()
-        layer.contentsScale = scale
-        layer.contents = ctx.makeImage()
+        let scale = window?.backingScaleFactor ?? 2
+        let rect = bounds.insetBy(dx: 0, dy: -Self.overflow)
+        let size = CGSize(width: (rect.width * scale).rounded(), height: (rect.height * scale).rounded())
+        if link != nil, let renderer = PowerFlowRenderer.shared {
+            let surface = metal ?? CAMetalLayer()
+            if metal == nil {
+                surface.device = renderer.device
+                surface.isOpaque = false
+                surface.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+                layer.insertSublayer(surface, at: 0)
+                metal = surface
+            }
+            if surface.frame != rect { surface.frame = rect }
+            if surface.contentsScale != scale { surface.contentsScale = scale }
+            if surface.drawableSize != size { surface.drawableSize = size }
+            if let drawable = surface.nextDrawable(),
+               let command = renderer.render(scene, into: drawable.texture, scale: scale, originY: Self.originY) {
+                if layer.contents != nil { layer.contents = nil }
+                command.present(drawable)
+                command.commit()
+                return
+            }
+        }
+        metal?.removeFromSuperlayer()
+        metal = nil
+        showBitmap()
+    }
+
+    private static let originY = frameInBlock.minY - overflow
+
+    func showBitmap() {
+        guard active else { return }
+        let scale = window?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        layer?.contents = scene.bitmap(width: Int((bounds.width * scale).rounded()),
+                                       height: Int(((bounds.height + 2 * Self.overflow) * scale).rounded()),
+                                       scale: scale, originY: Self.originY)
     }
 
     override func viewDidChangeBackingProperties() {
@@ -178,7 +201,8 @@ final class PowerFlowGraphic: NSView {
 
     // MARK: - 画面
 
-    private func drawScene(_ ctx: CGContext, _ style: Style, dt: Double) {
+    private func drawScene(_ style: Style, dt: Double) {
+        scene.blend(additive: style.dark)
         let lens = BlackHoleLens.shared
         let s = state
         let rs = Self.rate(s.system)
@@ -190,7 +214,7 @@ final class PowerFlowGraphic: NSView {
         // 内圈转一圈的时间跟整机功耗走，外圈按开普勒定律更慢
         let period = 2 * Double.pi * Self.inner * Self.scale / (Self.speed(s.system) * 0.55)
         spin += dt * 2 * .pi / period / Self.omega(Self.inner)
-        if style.dark { Self.halo(ctx, Self.center, 30, style.ink, (0.06 + 0.1 * rs) * style.gain, .plusLighter) }
+        if style.dark { scene.halo(Self.center, 30, style.ink.opacity(0.06 + 0.1 * rs)) }
 
         // 吸积流并入盘上物质运动方向一致的地方：适配器从左前方（那里向右走），电池从右后方（那里向左走）
         var inflows: [(end: CGPoint, rate: Double)] = []
@@ -199,27 +223,27 @@ final class PowerFlowGraphic: NSView {
         let inflowWatts = s.plugged ? (s.hasBattery ? adapterWatts : s.system) : 0
         if inflowWatts > 0 {
             let track = inflowTrack(from: CGPoint(x: 27.5, y: 39), azimuths: (.pi + 0.75, .pi + 1.55), ci: ci, si: si, lens: lens)
-            inflows.append((track.end, drawStream(ctx, style, key: "in", track: track, watts: inflowWatts, accelerate: true, dt: dt,
+            inflows.append((track.end, drawStream(style, key: "in", track: track, watts: inflowWatts, accelerate: true, dt: dt,
                                                   width: Self.spindle)))
         }
         if s.hasBattery, s.draining {
             let track = inflowTrack(from: CGPoint(x: 163.5, y: 39), azimuths: (0.3, 1.15), ci: ci, si: si, lens: lens)
-            inflows.append((track.end, drawStream(ctx, style, key: "battery", track: track, watts: -s.battery, accelerate: true, dt: dt,
+            inflows.append((track.end, drawStream(style, key: "battery", track: track, watts: -s.battery, accelerate: true, dt: dt,
                                                   width: Self.spindle)))
         }
-        drawDisk(ctx, style, lens: lens, ci: ci, si: si, rs: rs)
-        for inflow in inflows { hotspot(ctx, style, inflow.end, rate: inflow.rate, green: false) }
+        drawDisk(style, lens: lens, ci: ci, si: si, rs: rs)
+        for inflow in inflows { hotspot(style, inflow.end, rate: inflow.rate, green: false) }
         if s.hasBattery, s.charging {
             // 和吸积流成镜像：从黑洞抽出一根细线，中段摊开，再收进电池；路径更长，粒子加倍才不显得稀
             let base = CGPoint(x: Self.center.x, y: Self.center.y - BlackHoleLens.shadowRadius * Self.scale - 0.6)
             let jet = Track(Self.bezier(base, CGPoint(x: 98, y: 31), CGPoint(x: 138, y: 28.5), CGPoint(x: 163.5, y: 37), 40))
-            let r = drawStream(ctx, style, key: "jet", track: jet, watts: s.battery, accelerate: false, green: true, density: 2, dt: dt) {
+            let r = drawStream(style, key: "jet", track: jet, watts: s.battery, accelerate: false, green: true, density: 2, dt: dt) {
                 min(Self.spindle(1 - $0, $1), 3.2)
             }
-            Self.halo(ctx, base, 3 + 2 * r, style.green, (0.3 + 0.3 * r) * style.gain, style.glow)
-            hotspot(ctx, style, CGPoint(x: 164, y: 38), rate: r, green: true)
+            scene.halo(base, 3 + 2 * r, style.green.opacity((0.3 + 0.3 * r) * style.gain))
+            hotspot(style, CGPoint(x: 164, y: 38), rate: r, green: true)
         }
-        drawBattery(ctx, style)
+        drawBattery(style)
     }
 
     private func stepTilt(toward target: Double, dt: Double) -> Double {
@@ -244,19 +268,14 @@ final class PowerFlowGraphic: NSView {
     }
 
     /// 粒子盘：每颗粒子按开普勒速度绕圈，拖一段轨道弧；转到背面时被透镜弯到黑洞上方，靠近我们的一侧更亮
-    private func drawDisk(_ ctx: CGContext, _ style: Style, lens: BlackHoleLens, ci: Double, si: Double, rs: Double) {
+    private func drawDisk(_ style: Style, lens: BlackHoleLens, ci: Double, si: Double, rs: Double) {
         let radius = BlackHoleLens.shadowRadius * Self.scale
         let shadow = CGRect(x: Self.center.x - radius, y: Self.center.y - radius, width: radius * 2, height: radius * 2)
-        ctx.setFillColor(style.dark ? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.92)
-                                    : CGColor(srgbRed: 12 / 255, green: 12 / 255, blue: 16 / 255, alpha: 0.94))
-        ctx.fillEllipse(in: shadow)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.45 + 0.4 * rs).cgColor)
-        ctx.setLineWidth(0.4)
-        ctx.strokeEllipse(in: shadow.insetBy(dx: -0.15, dy: -0.15))
-
-        // 按亮度分 6 档、再按「是否挡在阴影前」分两组，每组一次描边
+        scene.blend(additive: false)
+        scene.rect(shadow, radius: radius, color: style.dark ? SIMD4(0, 0, 0, 0.92) : SIMD4(12/255, 12/255, 16/255, 0.94))
+        scene.rect(shadow, radius: radius, border: 0.4, color: SIMD4(1, 1, 1, Float(0.45 + 0.4 * rs)))
+        scene.blend(additive: style.dark)
         let levels = 6
-        let paths = (0..<levels * 2).map { _ in CGMutablePath() }
         if projection?.ci != ci { projection = DiskProjection(ci: ci, si: si, lens: lens) }
         guard let projection else { return }
         // 每段弧先取 3 个点（2 段）。被透镜拉长的弧（侧视时绕过阴影上下的那些）再按每段不超过 2 pt 加密，
@@ -281,9 +300,12 @@ final class PowerFlowGraphic: NSView {
             }
             let alpha = Self.clamp(seed.brightness * Self.beam(seed.radius, x, si) * boost, 0, 0.999)
             let lit = hypot(points[segments].x - Self.center.x, points[segments].y - Self.center.y) < radius
-            let path = paths[Int(alpha * Double(levels)) * 2 + (lit ? 1 : 0)]
-            path.move(to: points[0])
-            for q in 1...segments { path.addLine(to: points[q]) }
+            let level = Double(Int(alpha * Double(levels)))
+            // 独立混合的拖尾比原先合并描边更亮，尤其是阴影前重叠的那一圈。
+            let opacity = (level + 0.5) / Double(levels) * (lit ? 0.65 : 0.82)
+            let color = lit && !style.dark ? SIMD4<Float>(repeating: 1).opacity(opacity)
+                                          : style.ink.opacity(opacity * (style.dark ? 0.9 : 0.8))
+            scene.stroke(points[0...segments], width: 0.22 + 0.3 * level / Double(levels), color: color)
         }
         let count = Int(Self.lerp(240, Double(Self.seeds.count), rs).rounded())
         for i in 0..<count {
@@ -293,22 +315,6 @@ final class PowerFlowGraphic: NSView {
             addArc(seed, head: head, span: span, secondary: false, boost: 0.55 + 0.45 * rs)
             if seed.radius < 16, i % 2 == 0 { addArc(seed, head: head, span: span, secondary: true, boost: 0.45) }
         }
-        ctx.saveGState()
-        ctx.setBlendMode(style.glow)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        for (index, path) in paths.enumerated() where !path.isEmpty {
-            let level = index / 2
-            let alpha = (Double(level) + 0.5) / Double(levels)
-            // 浅色模式下挡在黑色阴影前的那一段要用白色，不然看不见
-            let color = index % 2 == 1 && !style.dark ? NSColor.white.withAlphaComponent(alpha)
-                                                      : style.ink.withAlphaComponent(alpha * (style.dark ? 0.9 : 0.8))
-            ctx.addPath(path)
-            ctx.setStrokeColor(color.cgColor)
-            ctx.setLineWidth(0.22 + 0.3 * Double(level) / Double(levels))
-            ctx.strokePath()
-        }
-        ctx.restoreGState()
     }
 
     /// 从图标出发的引入段 + 盘外沿的一段螺旋（按当前倾角投影），引入段顺着螺旋起点的切线接上
@@ -329,7 +335,7 @@ final class PowerFlowGraphic: NSView {
 
     /// 潮汐细丝：一束细丝沿路径流动。accelerate 为真时越落越快、越到后面拉得越长；否则反过来
     @discardableResult
-    private func drawStream(_ ctx: CGContext, _ style: Style, key: String, track: Track, watts: Double, accelerate: Bool,
+    private func drawStream(_ style: Style, key: String, track: Track, watts: Double, accelerate: Bool,
                             green: Bool = false, density: Double = 1, dt: Double, width: (Double, Double) -> Double) -> Double {
         let r = Self.rate(watts)
         let length = Double(track.length)
@@ -337,20 +343,10 @@ final class PowerFlowGraphic: NSView {
         let phase = (phases[key] ?? 23) + dt * Self.speed(watts) * 0.75 / length
         phases[key] = phase
         let color = green ? style.green : style.ink
-        ctx.saveGState()
-        ctx.setBlendMode(style.glow)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        // 很淡的一层辉光，没有硬边
-        ctx.addPath(track.path)
-        ctx.setStrokeColor(color.withAlphaComponent((green ? 0.06 : 0.045) * style.gain).cgColor)
-        ctx.setLineWidth(1.2 + 2 * r)
-        ctx.strokePath()
-
-        // 粒子数按路径长度折算（以左边约 60 pt 的吸积流为基准），按亮度 8 档 × 粗细 2 档合并描边
+        scene.stroke(track.points[...], width: 1.2 + 2 * r, color: color.opacity((green ? 0.06 : 0.045) * style.gain))
         let count = Int(Self.clamp((22 + watts * 2.2) * (length / 60) * density, 22, 420).rounded())
         let levels = 8
-        let paths = (0..<levels * 2).map { _ in CGMutablePath() }
+        var points = [CGPoint](repeating: .zero, count: 4)
         for i in 0..<count {
             let grain = Self.grains[i]
             let pace = grain.pace
@@ -364,57 +360,40 @@ final class PowerFlowGraphic: NSView {
             let alpha = grain.alpha * fade * (green ? 1.45 : 1)
             guard alpha >= 0.02 else { continue }
             let level = min(levels - 1, Int(alpha * (style.dark ? 0.85 : 0.75) * Double(levels)))
-            let path = paths[level * 2 + (grain.thick ? 1 : 0)]
             // 每颗 4 个点就够：拖尾最长约 14 pt，沿路径弯得很缓
             for q in 0...3 {
                 let along = max(0, s - tail * Double(3 - q) / 3)
                 let sample = track.sample(along)
                 let half = width(along / length, r)
                 let offset = grain.lane * half + 0.25 * sin(along / length * 11 - clock * 2.3 + Double(i) * 1.7) * half
-                let point = CGPoint(x: sample.point.x + sample.normal.dx * offset, y: sample.point.y + sample.normal.dy * offset)
-                if q == 0 { path.move(to: point) } else { path.addLine(to: point) }
+                points[q] = CGPoint(x: sample.point.x + sample.normal.dx * offset, y: sample.point.y + sample.normal.dy * offset)
             }
+            let opacity = (Double(level) + 0.5) / Double(levels) * 0.82
+            scene.stroke(points[...], width: grain.thick ? 0.325 : 0.215, color: color.opacity(opacity))
         }
-        for (index, path) in paths.enumerated() where !path.isEmpty {
-            ctx.addPath(path)
-            ctx.setStrokeColor(color.withAlphaComponent((Double(index / 2) + 0.5) / Double(levels)).cgColor)
-            ctx.setLineWidth(index % 2 == 0 ? 0.215 : 0.325)
-            ctx.strokePath()
-        }
-        ctx.restoreGState()
         return r
     }
 
     /// 流撞到的地方有个热斑，微微闪动
-    private func hotspot(_ ctx: CGContext, _ style: Style, _ point: CGPoint, rate r: Double, green: Bool) {
+    private func hotspot(_ style: Style, _ point: CGPoint, rate r: Double, green: Bool) {
         let flicker = 0.75 + 0.25 * sin(clock * 9.1) * sin(clock * 5.3 + 1)
-        Self.halo(ctx, point, 3.2 + 2.6 * r, green ? style.green : style.ink, (0.25 + 0.4 * r) * flicker * style.gain, style.glow)
+        scene.halo(point, 3.2 + 2.6 * r, (green ? style.green : style.ink).opacity((0.25 + 0.4 * r) * flicker * style.gain))
     }
 
     /// 电池图标按真实电量填充，充电时填充变绿
-    private func drawBattery(_ ctx: CGContext, _ style: Style) {
+    private func drawBattery(_ style: Style) {
         guard let percent = state.percent else { return }
-        let color = state.hovered == 2 ? FanitoPalette.foreground :
-            state.charging || state.draining ? FanitoPalette.foregroundSecondary : FanitoPalette.foregroundQuaternary
-        ctx.saveGState()
-        ctx.translateBy(x: 172, y: 39)
-        ctx.addPath(CGPath(roundedRect: CGRect(x: -6.6, y: -3.4, width: 12.6, height: 6.8), cornerWidth: 2, cornerHeight: 2, transform: nil))
-        ctx.setStrokeColor(color.cgColor)
-        ctx.setLineWidth(1)
-        ctx.strokePath()
-        ctx.addPath(CGPath(roundedRect: CGRect(x: 6.6, y: -1.35, width: 1.3, height: 2.7), cornerWidth: 0.65, cornerHeight: 0.65, transform: nil))
-        ctx.setFillColor(color.cgColor)
-        ctx.fillPath()
+        let color = (state.hovered == 2 ? FanitoPalette.foreground :
+            state.charging || state.draining ? FanitoPalette.foregroundSecondary : FanitoPalette.foregroundQuaternary).rgba
+        scene.blend(additive: false)
+        scene.rect(CGRect(x: 165.4, y: 35.6, width: 12.6, height: 6.8), radius: 2, border: 1, color: color)
+        scene.rect(CGRect(x: 178.6, y: 37.65, width: 1.3, height: 2.7), radius: 0.65, color: color)
         let fill = 9.4 * Self.clamp(percent / 100, 0, 1)
         if fill > 0.2 {
             let width = max(fill, 1.2)
-            let corner = min(0.9, width / 2)
-            ctx.addPath(CGPath(roundedRect: CGRect(x: -5, y: -1.85, width: width, height: 3.7), cornerWidth: corner, cornerHeight: corner,
-                               transform: nil))
-            ctx.setFillColor((state.charging ? style.green.withAlphaComponent(0.95) : color).cgColor)
-            ctx.fillPath()
+            scene.rect(CGRect(x: 167, y: 37.15, width: width, height: 3.7), radius: min(0.9, width / 2),
+                       color: state.charging ? style.green.opacity(0.95) : color)
         }
-        ctx.restoreGState()
     }
 
     // MARK: - 物理与小工具（纯计算，不碰界面）
@@ -548,18 +527,6 @@ final class PowerFlowGraphic: NSView {
             return CGPoint(x: a * p0.x + b * c1.x + c * c2.x + d * p3.x, y: a * p0.y + b * c1.y + c * c2.y + d * p3.y)
         }
     }
-    nonisolated private static func halo(_ ctx: CGContext, _ point: CGPoint, _ radius: CGFloat, _ color: NSColor, _ alpha: CGFloat,
-                             _ blend: CGBlendMode) {
-        guard alpha > 0.004, radius > 0,
-              let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
-                                        colors: [color.withAlphaComponent(alpha).cgColor, color.withAlphaComponent(alpha * 0.45).cgColor,
-                                                 color.withAlphaComponent(0).cgColor] as CFArray,
-                                        locations: [0, 0.35, 1]) else { return }
-        ctx.saveGState()
-        ctx.setBlendMode(blend)
-        ctx.drawRadialGradient(gradient, startCenter: point, startRadius: 0, endCenter: point, endRadius: radius, options: [])
-        ctx.restoreGState()
-    }
 
     private static let plugImage = NSImage(systemSymbolName: "powerplug.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
@@ -643,16 +610,20 @@ private struct FlowState {
 /// 当前外观下解析好的颜色：深色用叠加发光，浅色用普通叠放并压低亮度
 private struct Style {
     let dark: Bool
-    let ink: NSColor
-    let green: NSColor
+    let ink = FanitoPalette.foreground.rgba
+    let green = NSColor.systemGreen.rgba
     var gain: CGFloat { dark ? 1 : 0.62 }
-    var glow: CGBlendMode { dark ? .plusLighter : .normal }
+}
 
-    init(dark: Bool) {
-        self.dark = dark
-        ink = FanitoPalette.foreground.usingColorSpace(.sRGB) ?? .white
-        green = NSColor.systemGreen.usingColorSpace(.sRGB) ?? .green
+private extension NSColor {
+    var rgba: SIMD4<Float> {
+        let c = usingColorSpace(.sRGB) ?? .white
+        return SIMD4(Float(c.redComponent), Float(c.greenComponent), Float(c.blueComponent), Float(c.alphaComponent))
     }
+}
+
+private extension SIMD4 where Scalar == Float {
+    func opacity(_ value: Double) -> Self { Self(x, y, z, Float(value)) }
 }
 
 /// 折线路径，按弧长取点和法线
@@ -681,11 +652,6 @@ private struct Track {
 
     var length: CGFloat { cumulative.last ?? 0 }
     var end: CGPoint { points.last ?? .zero }
-    var path: CGPath {
-        let path = CGMutablePath()
-        path.addLines(between: points)
-        return path
-    }
 
     func sample(_ distance: CGFloat) -> (point: CGPoint, normal: CGVector) {
         let s = min(max(distance, 0), length)
