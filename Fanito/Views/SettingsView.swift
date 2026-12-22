@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable {
-    case fans, display, alerts, general, about
+    case fans, display, alerts, history, general, about
 
     var id: NSToolbarItem.Identifier { NSToolbarItem.Identifier(rawValue) }
 
@@ -11,6 +11,7 @@ enum SettingsSection: String, CaseIterable {
         case .fans: "Fans"
         case .display: "Display"
         case .alerts: "Alerts"
+        case .history: "History"
         case .general: "General"
         case .about: "About"
         }
@@ -22,12 +23,13 @@ enum SettingsSection: String, CaseIterable {
         case .fans: NSImage(named: "FanBlades")
         case .display: NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         case .alerts: NSImage(systemSymbolName: "bell", accessibilityDescription: nil)
+        case .history: NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: nil)
         case .general: NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         case .about: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
         }
     }
 
-    var needsLiveData: Bool { self != .general && self != .about }
+    var needsLiveData: Bool { self != .history && self != .general && self != .about }
 }
 
 class SettingsPage: NSView {

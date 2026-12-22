@@ -1110,6 +1110,83 @@ final class SystemMonitorTests: XCTestCase {
         XCTAssertEqual(saved.samples.count, 2)
     }
 
+    /// 记录是 1.7.2 真实存下的，只改了时间
+    func testHistorySavedByOneSevenTwoLoadsWithoutBusyApps() throws {
+        let date = Date().addingTimeInterval(-60).timeIntervalSinceReferenceDate
+        let saved = """
+            {"version":1,"revision":1,"samples":[{"peak":74.56725740432739,"cpu":74.56725740432739,"failed":[],\
+            "fanRPM":[4986.4951171875,5429.04541015625],"gpu":60.257070541381836,"battery":29.69,\
+            "fanPercent":91.43937120639171,"date":\(date)}]}
+            """
+        try Data(saved.utf8).write(to: historyURL)
+        start(ScriptedSampler([sample(0)]))
+        let restored = try XCTUnwrap(monitor.thermalHistory.first)
+        XCTAssertEqual(restored.cpu, 74.56725740432739)
+        XCTAssertNil(restored.busyCPU)
+    }
+
+    func testHistoryRemembersTheBusiestAppAcrossRestart() async throws {
+        let apps = BusyApps(cpu: BusyApp(name: "Xcode", iconPath: "/Applications/Xcode.app", percent: 61),
+                            gpu: BusyApp(name: "Final Cut Pro", percent: 48))
+        var first = sample(0), second = sample(0, cpu: 88)
+        first.date = Date().addingTimeInterval(-10)
+        second.date = Date()
+        monitor = SystemMonitor(samplingInterval: 5, sampler: ScriptedSampler([first, second]), defaults: defaults,
+                                historyURL: historyURL, alertMonitor: AlertMonitor(defaults: defaults) { _ in },
+                                readBusyApps: {
+                                    var apps = apps
+                                    apps.capturedAt = ProcessInfo.processInfo.systemUptime
+                                    return apps
+                                })
+        try await waitUntil { self.monitor.thermalRevision == 1 }
+        try await Task.sleep(for: .milliseconds(50))
+        monitor.refresh()
+        try await waitUntil { self.monitor.thermalHistory.last?.cpu == 88 }
+        XCTAssertEqual(monitor.thermalHistory.last?.busyCPU, apps.cpu)
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+        monitor.stop()
+        start(ScriptedSampler([sample(0)]))
+        XCTAssertEqual(monitor.thermalHistory.last?.busyGPU, apps.gpu)
+    }
+
+    /// 满载时 ps 会卡很久才返回，那份读数早就过期了
+    func testLateBusyAppReadingIsNotCreditedToTheCurrentMoment() async throws {
+        let read = OSAllocatedUnfairLock(initialState: false)
+        monitor = SystemMonitor(samplingInterval: 5, sampler: ScriptedSampler([sample(0), sample(10, cpu: 88)]), defaults: defaults,
+                                historyURL: historyURL, alertMonitor: AlertMonitor(defaults: defaults) { _ in },
+                                readBusyApps: {
+                                    read.withLock { $0 = true }
+                                    return BusyApps(cpu: BusyApp(name: "Xcode", percent: 61),
+                                                    capturedAt: ProcessInfo.processInfo.systemUptime - 30)
+                                })
+        try await waitUntil { self.monitor.thermalRevision == 1 && read.withLock { $0 } }
+        try await Task.sleep(for: .milliseconds(50))
+        monitor.refresh()
+        try await waitUntil { self.monitor.thermalHistory.last?.cpu == 88 }
+        XCTAssertNil(monitor.thermalHistory.last?.busyCPU)
+    }
+
+    func testHistoryLogSamplesWhatItNeedsAndRestoresTheChosenInterval() async throws {
+        let directory = historyURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        historyURL = directory.appendingPathComponent("thermal-history.json")
+        for block in SystemBlockID.allCases { defaults.set(false, forKey: block.visibilityPreference) }
+        defaults.set(false, forKey: PreferenceKey.showTemperature)
+        defaults.set(true, forKey: PreferenceKey.historyLogEnabled)
+        defaults.set(HistoryLogMode.detailed.rawValue, forKey: PreferenceKey.historyLogMode)
+        start(ScriptedSampler([sample(0)]), interval: 5)
+        let demand = monitor.samplingDemand
+        XCTAssertTrue([demand.cpu, demand.gpu, demand.chip, demand.ssd, demand.fans, demand.power].allSatisfy { $0 })
+        XCTAssertEqual(monitor.samplingInterval, 2, "用户选的 5 秒跟不上每 2 秒一行")
+        try await waitUntil { self.monitor.historyLog?.stats.days == 1 }
+
+        defaults.set(false, forKey: PreferenceKey.historyLogEnabled)
+        try await waitUntil { self.monitor.samplingInterval == 5 }
+        XCTAssertFalse(monitor.samplingDemand.power)
+        XCTAssertFalse(monitor.samplingDemand.gpu)
+    }
+
     func testSamplingIntervalIsClamped() {
         start(ScriptedSampler([sample(0)]), interval: 0)
         XCTAssertEqual(monitor.samplingInterval, 0.3)

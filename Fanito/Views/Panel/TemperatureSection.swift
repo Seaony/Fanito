@@ -83,6 +83,9 @@ private enum ThermalChart {
         /// 每格样本的平均时间（距 start 的秒数），点按真实时间摆，新数据进来整条线跟着左移
         let times: [Double?]
         let lines: [(TemperatureSeries, [Double?])]
+        /// 每格里占用最高的一次是哪个应用
+        let busyCPU: [BusyApp?]
+        let busyGPU: [BusyApp?]
         let binSeconds: TimeInterval
         /// 第一格起点距 start 的秒数（≤ 0）
         let binOrigin: TimeInterval
@@ -141,6 +144,13 @@ private enum ThermalChart {
         var fanPctSums = [Double](repeating: 0, count: columnCount)
         var fanPctCounts = [Int](repeating: 0, count: columnCount)
 
+        var busyCPU = [BusyApp?](repeating: nil, count: binCount)
+        var busyGPU = [BusyApp?](repeating: nil, count: binCount)
+        func busier(_ a: BusyApp?, _ b: BusyApp?) -> BusyApp? {
+            guard let a, let b else { return a ?? b }
+            return b.percent > a.percent ? b : a
+        }
+
         var hasBattery = false
         var peak: Double?
 
@@ -157,6 +167,8 @@ private enum ThermalChart {
             let lineIdx = min(binCount - 1, max(0, Int(floor(epoch / binSeconds) - firstBin)))
             timeSums[lineIdx] += offset
             timeCounts[lineIdx] += 1
+            busyCPU[lineIdx] = busier(busyCPU[lineIdx], sample.busyCPU)
+            busyGPU[lineIdx] = busier(busyGPU[lineIdx], sample.busyGPU)
             if let v = sample.cpu, v.isFinite { cpuSums[lineIdx] += v; cpuCounts[lineIdx] += 1 }
             if let v = sample.gpu, v.isFinite { gpuSums[lineIdx] += v; gpuCounts[lineIdx] += 1 }
             if let v = sample.ssd, v.isFinite { ssdSums[lineIdx] += v; ssdCounts[lineIdx] += 1 }
@@ -213,6 +225,8 @@ private enum ThermalChart {
             middleLabel: timeAxisFormatter.string(from: middle),
             times: times,
             lines: [(.cpu, cpuLine), (.gpu, gpuLine), (.ssd, ssdLine), (.battery, batLine)],
+            busyCPU: busyCPU,
+            busyGPU: busyGPU,
             binSeconds: binSeconds,
             binOrigin: firstBin * binSeconds - startEpoch,
             fans: fanLine,
@@ -632,12 +646,19 @@ final class TemperatureSection: NSView {
                 return (Self.yPosition(value, domain: chart.domain, in: plot) - cursor.frame.minY, series.color)
             }
             cursor.isHidden = false
-            let rows = chart.lines.filter { $0.0 != .battery || chart.hasBattery }.map { series, values in
+            var rows = chart.lines.filter { $0.0 != .battery || chart.hasBattery }.map { series, values in
                 ChartTooltip.Row(name: series.title, value: values[index].map { PanelFormat.degrees($0, unit: unit, showUnit: true) } ?? "—")
+            }
+            // GPU 占用很低时排第一的多半只是在画界面，不提它
+            for (label, app, floor) in [("CPU", chart.busyCPU[index], 1.0), ("GPU", chart.busyGPU[index], 10)] {
+                guard let app, app.percent >= floor else { continue }
+                rows.append(ChartTooltip.Row(name: app.title, value: "\(label) \(PanelFormat.percent(app.percent))",
+                                             iconPath: app.iconPath, isApp: true))
             }
             let tooltip = ChartTooltip(title: ChartTooltip.time(chart.start.addingTimeInterval(time)), rows: rows)
             tip.show(tooltip, in: self, at: CGPoint(x: x, y: plot.maxY), width: plot.width)
-            let origin = x < plot.midX ? x + 8 : x - tip.frame.width - 8
+            // 应用名长时浮层会变宽，两边都放不下就贴着图的边
+            let origin = min(max(0, x < plot.midX ? x + 8 : x - tip.frame.width - 8), bounds.width - tip.frame.width)
             tip.setFrameOrigin(CGPoint(x: origin, y: plot.minY + 1))
             return
         }

@@ -163,6 +163,11 @@ nonisolated enum PanelFormat {
         return (value * factor).rounded() / factor
     }
 
+    /// 磁盘上的文件大小，按访达的十进制口径
+    static func fileSize(_ bytes: Int64) -> String {
+        FanitoByteFormatting.string(max(0, bytes), style: .file, locale: FanitoLocalization.currentLanguage.locale)
+    }
+
     static func rate(_ value: Double, showPerSecond: Bool = true) -> String {
         let bytes = FanitoByteFormatting.string(Int64(max(0, value)), style: .decimal, locale: locale)
         return showPerSecond ? bytes + "/s" : bytes

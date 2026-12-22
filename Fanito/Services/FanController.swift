@@ -115,6 +115,19 @@ final class FanController: ObservableObject {
     var confirmedTargets: [Int: Int] { state.confirmedTargets }
     var isControlling: Bool { phase == .controlled }
     var activeMode: Mode { isControlling ? mode : .automatic }
+    /// 历史记录用的模式名。交还失败、正在切换时说不准风扇归谁管，返回 nil，不能写成自动
+    var confirmedModeTitle: String? {
+        switch phase {
+        case .requested, .released: FanitoLocalization.string("Auto")
+        case .applying, .releasing, .unknown, .recoveryRequired: nil
+        case .controlled:
+            switch mode {
+            case .automatic: FanitoLocalization.string("Auto")
+            case .manual: FanitoLocalization.string("Manual")
+            case .preset(let id): presets.first { $0.id == id }?.title
+            }
+        }
+    }
     var isApplying: Bool { phase == .applying || phase == .releasing }
     var manualRemaining: TimeInterval? { manualUntil.map { max(0, $0 - uptime) } }
     var hasControlActivity: Bool { activity != nil }

@@ -54,7 +54,12 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
+    /// 实际的采样间隔：用户选的间隔比历史记录的频率慢时，按历史记录的来
     private(set) var samplingInterval: TimeInterval
+    private var requestedInterval: TimeInterval
+    let historyLog: HistoryLog?
+    private var busyApps: BusyApps?
+    private var busyAppTask: Task<Void, Never>?
     /// 面板开着没有：采样快慢和面板里的动画都看它
     @Published private(set) var isPanelVisible = false
     /// 面板或设置开着：界面要跟着每次采样刷新
@@ -108,6 +113,9 @@ final class SystemMonitor: ObservableObject {
         var fanPercent: Double?
         /// 已尝试但读取失败。没采的序列也可能为 nil，只有失败才断线。
         var failed: Set<String> = []
+        /// 当时 CPU、GPU 占用最高的应用；1.7.2 及更早存的样本没有
+        var busyCPU: BusyApp?
+        var busyGPU: BusyApp?
     }
 
     nonisolated struct ThermalArchive: Codable, Sendable {
@@ -133,7 +141,8 @@ final class SystemMonitor: ObservableObject {
         defaults: UserDefaults = .standard,
         historyURL: URL? = SystemMonitor.thermalHistoryURL,
         alertMonitor: AlertMonitor? = nil,
-        sampleBudget: Duration = .seconds(3)
+        sampleBudget: Duration = .seconds(3),
+        readBusyApps: (@Sendable () async -> BusyApps?)? = nil
     ) {
         self.sampler = sampler
         self.defaults = defaults
@@ -141,6 +150,10 @@ final class SystemMonitor: ObservableObject {
         self.alertMonitor = alertMonitor ?? AlertMonitor(defaults: defaults)
         self.sampleBudget = sampleBudget
         self.samplingInterval = Self.clampedInterval(samplingInterval)
+        requestedInterval = self.samplingInterval
+        historyLog = historyURL.map {
+            HistoryLog(directory: $0.deletingLastPathComponent().appendingPathComponent("History", isDirectory: true))
+        }
         reloadPreferences()
         // 重启后接着画上次的温度图，缺的那段图上断开
         thermalHistory = Self.loadThermalHistory(from: historyURL)
@@ -148,11 +161,15 @@ final class SystemMonitor: ObservableObject {
         lastSavedThermalRevision = thermalRevision
         refresh()
         start()
+        if historyURL != nil { watchBusyApps(readBusyApps) }
         let center = NotificationCenter.default
         observers.append(center.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.saveThermalHistory(synchronous: true) }
+            MainActor.assumeIsolated {
+                self?.saveThermalHistory(synchronous: true)
+                self?.historyLog?.flush()
+            }
         })
         observers.append(center.addObserver(
             forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
@@ -163,6 +180,7 @@ final class SystemMonitor: ObservableObject {
 
     deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
+        busyAppTask?.cancel()
     }
 
     private func reloadPreferences() {
@@ -172,25 +190,46 @@ final class SystemMonitor: ObservableObject {
         })
         keepsThermalHistory = defaults.object(forKey: PreferenceKey.showTemperature) as? Bool ?? true
         alertsEnabled = defaults.bool(forKey: PreferenceKey.notificationAlerts)
+        historyLog?.setMode(defaults.bool(forKey: PreferenceKey.historyLogEnabled) ? .read(from: defaults) : nil)
+        applyInterval()
+    }
+
+    /// 面板关着也每 10 秒看一次谁最忙，回看温度曲线时才对得上当时的应用
+    private func watchBusyApps(_ read: (@Sendable () async -> BusyApps?)?) {
+        let reader = BusyAppReader()
+        busyAppTask = Task { [weak self] in
+            while !Task.isCancelled {
+                if let self, keepsThermalHistory || historyLog?.mode != nil {
+                    busyApps = if let read { await read() } else { await reader.read() }
+                }
+                try? await Task.sleep(for: .seconds(BusyAppReader.interval))
+            }
+        }
+    }
+
+    /// 错过一轮就算过期，不能把早就结束的负载算到现在头上
+    private var currentBusyApps: BusyApps? {
+        busyApps.flatMap { ProcessInfo.processInfo.systemUptime - $0.capturedAt < BusyAppReader.interval * 2 ? $0 : nil }
     }
 
     var samplingDemand: SamplingDemand {
         let control = FanThermalDemand.current
         let settings = isSettingsOpen && settingsNeedsLiveData
+        let logging = historyLog?.mode != nil
         func visible(_ block: SystemBlockID) -> Bool { isPanelVisible && visibleBlocks.contains(block) }
         return SamplingDemand(
             // 面板关着也照常采，区块被隐藏时才不采：打开时 CPU 第一笔才是当下的占用，GPU 也有最近一分钟的历史
-            cpu: visibleBlocks.contains(.cpu) || menu.enabled.contains(.cpu) || settings || alertsEnabled,
+            cpu: visibleBlocks.contains(.cpu) || menu.enabled.contains(.cpu) || settings || alertsEnabled || logging,
             memory: visibleBlocks.contains(.memory) || menu.enabled.contains(.memory) || settings || alertsEnabled,
-            gpu: visibleBlocks.contains(.gpu) || menu.enabled.contains(.gpu) || settings,
+            gpu: visibleBlocks.contains(.gpu) || menu.enabled.contains(.gpu) || settings || logging,
             network: true,
             disk: true,
             volume: visible(.storage) || menu.enabled.contains(.storage) || settings || alertsEnabled,
-            power: visible(.power) || menu.enabled.contains(.power) || settings,
-            ssd: keepsThermalHistory || settings || control.needsLiveSSDTemperature,
-            chip: keepsThermalHistory || menu.enabled.contains(.temperature) || alertsEnabled || isLive
+            power: visible(.power) || menu.enabled.contains(.power) || settings || logging,
+            ssd: keepsThermalHistory || settings || control.needsLiveSSDTemperature || logging,
+            chip: keepsThermalHistory || logging || menu.enabled.contains(.temperature) || alertsEnabled || isLive
                 || control.needsLiveChipTemperature,
-            fans: keepsThermalHistory || menu.enabled.contains(.fanSpeed) || menu.showsFan || isLive || control.needsFanControlState
+            fans: keepsThermalHistory || logging || menu.enabled.contains(.fanSpeed) || menu.showsFan || isLive || control.needsFanControlState
         )
     }
 
@@ -299,7 +338,12 @@ final class SystemMonitor: ObservableObject {
     }
 
     func setSamplingInterval(_ requested: TimeInterval) {
-        let interval = Self.clampedInterval(requested)
+        requestedInterval = Self.clampedInterval(requested)
+        applyInterval()
+    }
+
+    private func applyInterval() {
+        let interval = min(requestedInterval, historyLog?.mode?.interval ?? requestedInterval)
         guard samplingInterval != interval else { return }
         samplingInterval = interval
         start()
@@ -316,7 +360,7 @@ final class SystemMonitor: ObservableObject {
         }
         let read = Read()
         if controlOnly { controlRead = read } else { regularRead = read }
-        let livePower = isPanelVisible || menu.enabled.contains(.power) || menu.enabled.contains(.temperature) || alertMonitor.needsTemperatureRefresh
+        let livePower = isPanelVisible || historyLog?.mode == .detailed || menu.enabled.contains(.power) || menu.enabled.contains(.temperature) || alertMonitor.needsTemperatureRefresh
         let recheckVolume = !controlOnly && alertMonitor.needsVolumeRefresh
         let demand = demandForRead(controlOnly: controlOnly, afterWake: afterWake)
         let started = ProcessInfo.processInfo.systemUptime
@@ -385,10 +429,33 @@ final class SystemMonitor: ObservableObject {
             alertMonitor.evaluateTemperature(sample, now: now)
         } else {
             appendHistory(sample)
+            recordHistoryLog(sample, now: now)
             snapshot = sample
             feed.snapshot = sample
             alertMonitor.evaluate(sample, now: now)
         }
+    }
+
+    private func recordHistoryLog(_ snapshot: SystemSnapshot, now: TimeInterval) {
+        // 风扇数量还没读到时先不记，不然当天的表头会少几列
+        guard let historyLog, historyLog.isDue(at: now), snapshot.power.reportedFanCountIsKnown else { return }
+        let frame = snapshot.thermalFrame
+        func measured(_ reading: TemperatureReading?) -> Double? {
+            guard snapshot.didSampleChip, let reading, reading.stamp == frame?.stamp, reading.quality != .stale else { return nil }
+            return reading.value
+        }
+        let drive = snapshot.driveHealth
+        historyLog.record(HistoryLogEntry(
+            date: snapshot.date, cpu: measured(frame?.cpu), gpu: measured(frame?.gpu),
+            // SSD 约 5 分钟才读一次，中间几行沿用上一次的读数
+            ssd: drive.temperatureIsStale ? nil : drive.temperatureCelsius, battery: measured(frame?.battery),
+            fans: (0..<snapshot.power.reportedFanCount).map { index in
+                snapshot.power.fans.first { $0.index == index }?.revolutionsPerMinute
+            },
+            mode: controller?.confirmedModeTitle ?? "", watts: snapshot.power.systemLoadWatts,
+            cpuLoad: snapshot.cpu.isAvailable && snapshot.didSampleCPU ? snapshot.cpu.total : nil,
+            gpuLoad: snapshot.gpu.utilizationPercent, busy: currentBusyApps ?? BusyApps()
+        ), at: now)
     }
 
     private func appendThermalHistory(_ snapshot: SystemSnapshot) {
@@ -431,7 +498,9 @@ final class SystemMonitor: ObservableObject {
             fanRPM: power.fans.map(\.revolutionsPerMinute).filter(\.isFinite),
             peak: peak,
             fanPercent: finite(Self.fanPercent(power.fans)),
-            failed: failed
+            failed: failed,
+            busyCPU: currentBusyApps?.cpu,
+            busyGPU: currentBusyApps?.gpu
         )
         let bucket = floor(snapshot.date.timeIntervalSince1970 / Self.thermalBucketSeconds)
         if let last = thermalHistory.last,
@@ -451,7 +520,9 @@ final class SystemMonitor: ObservableObject {
                 fanRPM: sample.fanRPM,
                 peak: mergedPeak,
                 fanPercent: sample.fanPercent,
-                failed: last.failed.union(failed)
+                failed: last.failed.union(failed),
+                busyCPU: sample.busyCPU ?? last.busyCPU,
+                busyGPU: sample.busyGPU ?? last.busyGPU
             )
         } else {
             thermalHistory.append(sample)

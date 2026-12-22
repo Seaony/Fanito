@@ -152,6 +152,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         case .fans: FanSettings(monitor: monitor, fanController: fanController, updates: updates)
         case .display: DisplaySettings(monitor: monitor, fanController: fanController, updates: updates)
         case .alerts: AlertSettings(monitor: monitor, fanController: fanController, updates: updates)
+        case .history: HistorySettings(monitor: monitor, fanController: fanController, updates: updates)
         case .general: GeneralSettings(monitor: monitor, fanController: fanController, updates: updates)
         case .about: AboutSettings(monitor: monitor, fanController: fanController, updates: updates)
         }
@@ -166,6 +167,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
             .store(in: &observations)
         if section.needsLiveData { observe(monitor.objectWillChange) }
         if section == .fans { observe(fanController.objectWillChange) }
+        if section == .history, let log = monitor.historyLog { observe(log.objectWillChange) }
         if section == .about { observe(updates.objectWillChange) }
     }
 

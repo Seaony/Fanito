@@ -609,7 +609,7 @@ enum DiagnosticsReport {
         let keys = [
             PreferenceKey.samplingInterval, PreferenceKey.cpuAlertThreshold, PreferenceKey.memoryAlertThreshold,
             PreferenceKey.diskAlertThreshold, PreferenceKey.temperatureAlertThreshold, PreferenceKey.notificationAlerts,
-            PreferenceKey.alertSounds, PreferenceKey.repeatAlerts, FanPreferenceKey.manualPercent,
+            PreferenceKey.alertSounds, PreferenceKey.repeatAlerts, PreferenceKey.historyLogEnabled, FanPreferenceKey.manualPercent,
             FanPreferenceKey.syncManualFans, FanPreferenceKey.automaticRestoreDuration
         ]
         for key in keys {
@@ -619,6 +619,9 @@ enum DiagnosticsReport {
         }
         if let raw = domain[PreferenceKey.temperatureUnit] as? String, let unit = TemperatureUnit(rawValue: raw) {
             lines.append("temperatureUnit = \(unit.rawValue)")
+        }
+        if let raw = domain[PreferenceKey.historyLogMode] as? String, let mode = HistoryLogMode(rawValue: raw) {
+            lines.append("historyLogMode = \(mode.rawValue)")
         }
         // 图形界面沿用控制器过滤坏记录后的次序；命令行只读旧数据，不触发迁移。
         if let presets {

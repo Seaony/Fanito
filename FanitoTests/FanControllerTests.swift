@@ -1052,6 +1052,7 @@ final class FanControllerTests: XCTestCase {
         try await waitUntil { helper.restores == 1 && !controller.isApplying }
         XCTAssertNotNil(controller.lastError)
         XCTAssertEqual(controller.phase, .recoveryRequired)
+        XCTAssertNil(controller.confirmedModeTitle, "风扇可能还在手动，历史记录不能写成自动")
 
         let sample = snapshot(fans: [fan(0, manual: true), fan(1, manual: true)])
         now += 4

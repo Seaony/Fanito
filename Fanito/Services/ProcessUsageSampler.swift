@@ -56,11 +56,32 @@ nonisolated enum ProcessCPU {
     }
 
     /// ps 是 setuid root，能读到 WindowServer、Spotlight 这类 root 进程；App 自己直接读会漏掉这些常见发热源。
-    static func read() -> ProcessCPUSnapshot? {
+    static func readSamples() -> [Sample]? {
+        guard let (output, pid) = run(["-axww", "-o", "pid=,pcpu=,comm="]) else { return nil }
+        return parse(output, excluding: pid)
+    }
+
+    /// 只要在忙的进程。查全部进程的路径占了 ps 一大半开销，先列占用率，再给有占用的和 `also` 里的查路径。
+    /// `also` 在两步之间调用，GPU 用时跟占用率才是同一刻的。
+    static func readBusySamples(also requested: () -> Set<Int32>) -> [Sample]? {
+        guard let (list, own) = run(["-axo", "pid=,pcpu="]) else { return nil }
+        let pids = requested()
+        let busy = list.split(separator: "\n").compactMap { line -> Int32? in
+            let fields = line.split(separator: " ")
+            guard fields.count == 2, let pid = Int32(fields[0]), pid != own, let percent = Double(fields[1]),
+                  percent > 0 || pids.contains(pid) else { return nil }
+            return pid
+        }
+        guard !busy.isEmpty else { return [] }
+        return run(["-ww", "-o", "pid=,pcpu=,comm=", "-p", busy.map(String.init).joined(separator: ",")])
+            .map { parse($0.output) }
+    }
+
+    private static func run(_ arguments: [String]) -> (output: String, pid: Int32)? {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-axww", "-o", "pid=,pcpu=,comm="]
+        process.arguments = arguments
         // 有些语言环境用逗号做小数点，Double 解析不了。
         process.environment = ["LC_ALL": "C"]
         process.standardOutput = output
@@ -68,8 +89,13 @@ nonisolated enum ProcessCPU {
         do { try process.run() } catch { return nil }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        let samples = parse(String(decoding: data, as: UTF8.self), excluding: process.processIdentifier)
+        // 按进程号查时，两步之间有进程退出也会返回 1，读到内容就算成功
+        guard process.terminationStatus == 0 || !data.isEmpty else { return nil }
+        return (String(decoding: data, as: UTF8.self), process.processIdentifier)
+    }
+
+    static func read() -> ProcessCPUSnapshot? {
+        guard let samples = readSamples() else { return nil }
         var snapshot = group(samples, cores: ProcessInfo.processInfo.activeProcessorCount)
         // 现查运行中应用一次要 10 毫秒左右，放在主线程上每次刷新都会卡一下，跟 ps 一起在后台查
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }

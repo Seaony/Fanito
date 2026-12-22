@@ -24,6 +24,10 @@ enum PreferenceKey {
     static let processListExpanded = "processListExpanded"
     /// 温度曲线选的时间范围（秒），没存过或认不出时用 10 分钟
     static let temperatureRange = "temperatureRange"
+    /// 历史记录是否开启，默认关闭
+    static let historyLogEnabled = "historyLogEnabled"
+    /// 历史记录的频率和保留天数，没存过或认不出时用「日常」
+    nonisolated static let historyLogMode = "historyLogMode"
     /// Sparkle 检查到的新版本号，面板标题栏显示「有新版本」用
     static let availableUpdateVersion = "availableUpdateVersion"
 

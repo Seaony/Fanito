@@ -192,6 +192,9 @@ struct ChartTooltip: Equatable {
         var isEmphasized = false
         /// 数值的颜色，nil 用主色
         var tint: NSColor?
+        var iconPath: String?
+        /// 应用行：和上面的读数隔一条线，名字左边留图标位，过长时截断
+        var isApp = false
     }
 
     var title: String?
@@ -217,6 +220,21 @@ final class ChartTooltipView: NSView {
     private let font = NSFont.fanitoDigits(ofSize: 10.5, weight: .regular)
     private let bold = NSFont.fanitoDigits(ofSize: 10.5, weight: .semibold)
     private static let noteWidth: CGFloat = 232
+    private static let appNameWidth: CGFloat = 120
+    private static let appIndent: CGFloat = 16
+    private static var icons: [String: NSImage] = [:]
+
+    private static func icon(_ path: String) -> NSImage {
+        if let cached = icons[path] { return cached }
+        let image = NSWorkspace.shared.icon(forFile: path)
+        icons[path] = image
+        return image
+    }
+
+    private func nameWidth(_ row: ChartTooltip.Row) -> CGFloat {
+        let width = ceil(row.name.size(withAttributes: [.font: font]).width)
+        return row.isApp ? Self.appIndent + min(Self.appNameWidth, width) : width
+    }
 
     func show(_ tooltip: ChartTooltip?, in view: NSView, at point: CGPoint, width: CGFloat) {
         guard let tooltip else {
@@ -237,7 +255,7 @@ final class ChartTooltipView: NSView {
             model = tooltip
             let titleWidth = (tooltip.title ?? "").size(withAttributes: [.font: font]).width
             let rowWidth = tooltip.rows.map {
-                $0.name.size(withAttributes: [.font: font]).width + 8 + $0.value.size(withAttributes: [.font: bold]).width
+                nameWidth($0) + 8 + $0.value.size(withAttributes: [.font: bold]).width
             }.max() ?? 0
             let note = tooltip.note.map {
                 ($0 as NSString).boundingRect(with: NSSize(width: Self.noteWidth, height: .greatestFiniteMagnitude),
@@ -245,7 +263,8 @@ final class ChartTooltipView: NSView {
             } ?? .zero
             let count = tooltip.rows.count + (tooltip.title == nil ? 0 : 1)
             setFrameSize(NSSize(width: max(104, ceil(max(titleWidth, rowWidth, note.width)) + 16),
-                                height: CGFloat(count * 15 + 10) + (tooltip.note == nil ? 0 : ceil(note.height) + 2)))
+                                height: CGFloat(count * 15 + 10) + (tooltip.note == nil ? 0 : ceil(note.height) + 2)
+                                    + (tooltip.rows.contains(where: \.isApp) ? 7 : 0)))
             needsDisplay = true
         }
         let x = min(max(point.x - bounds.width / 2, 0), max(0, width - bounds.width))
@@ -270,8 +289,28 @@ final class ChartTooltipView: NSView {
             label(title, highlighted: false)
             y += 15
         }
+        var divided = false
         for row in model.rows {
-            label(row.name, highlighted: row.isEmphasized)
+            if row.isApp {
+                if !divided {
+                    FanitoPalette.track.setFill()
+                    NSRect(x: 8, y: y + 3, width: bounds.width - 16, height: 0.5).fill()
+                    y += 7
+                    divided = true
+                }
+                if let path = row.iconPath {
+                    Self.icon(path).draw(in: NSRect(x: 7, y: y, width: 13, height: 13), from: .zero, operation: .sourceOver,
+                                         fraction: 1, respectFlipped: true, hints: nil)
+                }
+                let style = NSMutableParagraphStyle()
+                style.lineBreakMode = .byTruncatingTail
+                (row.name as NSString).draw(
+                    in: NSRect(x: 8 + Self.appIndent, y: y, width: nameWidth(row) - Self.appIndent + 1, height: 15),
+                    withAttributes: [.font: font, .foregroundColor: FanitoPalette.foregroundSecondary, .paragraphStyle: style]
+                )
+            } else {
+                label(row.name, highlighted: row.isEmphasized)
+            }
             let x = bounds.width - 8 - row.value.size(withAttributes: [.font: bold]).width
             row.value.draw(at: NSPoint(x: x, y: y), withAttributes: [.font: bold, .foregroundColor: row.tint ?? FanitoPalette.foreground])
             y += 15
