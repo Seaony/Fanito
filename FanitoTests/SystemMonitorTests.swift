@@ -90,7 +90,10 @@ final class SystemMonitorTests: XCTestCase {
         sample.power.reportedFanCount = 1
         sample.power.reportedFanCountIsKnown = true
         sample.power.forceTestCapability = .absent
+        sample.network.isAvailable = true
         sample.network.downloadBytesPerSecond = 100 + seconds
+        sample.diskActivity.hasReadRate = true
+        sample.diskActivity.hasWriteRate = true
         sample.diskActivity.writeBytesPerSecond = 200 + seconds
         return sample
     }
@@ -587,6 +590,8 @@ final class SystemMonitorTests: XCTestCase {
         first.network = NetworkUsage(downloadBytesPerSecond: 12_300_000, uploadBytesPerSecond: 856_000, isAvailable: true)
         var missing = sample(1)
         missing.didSampleCPU = false
+        missing.network = NetworkUsage()
+        missing.diskActivity = DiskActivity()
         start(ScriptedSampler([first, missing]))
         try await waitUntil { self.monitor.snapshot.date == first.date }
         let demand = monitor.samplingDemand
@@ -728,6 +733,35 @@ final class SystemMonitorTests: XCTestCase {
         XCTAssertFalse(monitor.showsLiveData)
         let requests = await sampler.requests
         XCTAssertEqual(requests.map(\.forced), [false, true, true])
+    }
+
+    func testOpenPanelReadsPowerLiveWithoutMenuBarPower() async throws {
+        // 菜单栏没开功率和温度时，面板上的功率曾经 5 秒才更新一次
+        defaults.set(MenuBarValue.fanSpeed.rawValue, forKey: PreferenceKey.menuBarValue)
+        let sampler = ScriptedSampler([sample(0)])
+        start(sampler)
+        try await waitUntil { await sampler.requests.count == 1 }
+        monitor.setPanelVisible(true)
+        defer { monitor.setPanelVisible(false) }
+        try await waitUntil { await sampler.requests.count >= 2 }
+        let requests = await sampler.requests
+        XCTAssertEqual(requests.prefix(2).map(\.livePower), [false, true])
+    }
+
+    func testMissedNetworkAndDiskReadingsStayUnknownInHistory() async throws {
+        // 没读到的那一秒曾经按 0 B/s 画进走势，看起来像网络断了一下
+        var missed = sample(1)
+        missed.network = NetworkUsage()
+        missed.diskActivity = DiskActivity()
+        start(ScriptedSampler([sample(0), missed, sample(2)]))
+        for count in 1...3 {
+            if count > 1 { monitor.refresh() }
+            try await waitUntil { self.monitor.recentHistoryDates.count == count }
+        }
+        XCTAssertEqual(monitor.downloadHistory, [100, nil, 102])
+        XCTAssertEqual(monitor.uploadHistory, [0, nil, 0])
+        XCTAssertEqual(monitor.diskReadHistory, [0, nil, 0])
+        XCTAssertEqual(monitor.diskWriteHistory, [200, nil, 202])
     }
 
     func testAlertCrossingsRequestOnlyOutstandingRechecks() async throws {

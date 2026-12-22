@@ -83,10 +83,10 @@ final class SystemMonitor: ObservableObject {
 
     // 直接维护平铺历史数组，避免视图每次刷新时 7 次全量 .map/.compactMap 分配新数组
     private(set) var recentHistoryDates: [Date] = []
-    private(set) var downloadHistory: [Double] = []
-    private(set) var uploadHistory: [Double] = []
-    private(set) var diskReadHistory: [Double] = []
-    private(set) var diskWriteHistory: [Double] = []
+    private(set) var downloadHistory: [Double?] = []
+    private(set) var uploadHistory: [Double?] = []
+    private(set) var diskReadHistory: [Double?] = []
+    private(set) var diskWriteHistory: [Double?] = []
     private(set) var gpuHistory: [Double] = []
     private(set) var gpuHistoryDates: [Date] = []
     private(set) var powerHistory: [Double] = []
@@ -316,7 +316,7 @@ final class SystemMonitor: ObservableObject {
         }
         let read = Read()
         if controlOnly { controlRead = read } else { regularRead = read }
-        let livePower = menu.enabled.contains(.power) || menu.enabled.contains(.temperature) || alertMonitor.needsTemperatureRefresh
+        let livePower = isPanelVisible || menu.enabled.contains(.power) || menu.enabled.contains(.temperature) || alertMonitor.needsTemperatureRefresh
         let recheckVolume = !controlOnly && alertMonitor.needsVolumeRefresh
         let demand = demandForRead(controlOnly: controlOnly, afterWake: afterWake)
         let started = ProcessInfo.processInfo.systemUptime
@@ -563,10 +563,12 @@ final class SystemMonitor: ObservableObject {
         appendThermalHistory(snapshot)
         let date = snapshot.date
         recentHistoryDates.append(date)
-        downloadHistory.append(snapshot.network.downloadBytesPerSecond)
-        uploadHistory.append(snapshot.network.uploadBytesPerSecond)
-        diskReadHistory.append(snapshot.diskActivity.readBytesPerSecond)
-        diskWriteHistory.append(snapshot.diskActivity.writeBytesPerSecond)
+        // 没读到的记 nil，走势图上留空；记成 0 会像网络或磁盘停了一下
+        let network = snapshot.network, disk = snapshot.diskActivity
+        downloadHistory.append(network.isAvailable ? network.downloadBytesPerSecond : nil)
+        uploadHistory.append(network.isAvailable ? network.uploadBytesPerSecond : nil)
+        diskReadHistory.append(disk.hasReadRate ? disk.readBytesPerSecond : nil)
+        diskWriteHistory.append(disk.hasWriteRate ? disk.writeBytesPerSecond : nil)
         if let gpu = snapshot.gpu.utilizationPercent {
             gpuHistory.append(gpu)
             gpuHistoryDates.append(date)

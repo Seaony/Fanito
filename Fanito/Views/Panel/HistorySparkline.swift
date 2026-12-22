@@ -5,8 +5,9 @@ final class HistorySparkline: NSView {
     override var isFlipped: Bool { true }
     private let id: SystemBlockID
     private var dates: [Date] = []
-    private var primary: [Double] = []
-    private var secondary: [Double] = []
+    /// nil 是那一秒没读到，图上留空，不能画成 0
+    private var primary: [Double?] = []
+    private var secondary: [Double?] = []
     private var hovered: Int?
     private var active = false
     private let slots = 30
@@ -73,12 +74,12 @@ final class HistorySparkline: NSView {
         let rows: [ChartTooltip.Row]
         let x: CGFloat
         if id == .gpu {
-            rows = [.init(name: "GPU", value: PanelFormat.percent(primary[index]))]
+            rows = [.init(name: "GPU", value: primary[index].map(PanelFormat.percent) ?? "—")]
             x = CGFloat(first + index) * step
         } else {
             rows = [
-                .init(name: FanitoLocalization.string(id == .network ? "Download" : "Read"), value: PanelFormat.rate(primary[index])),
-                .init(name: FanitoLocalization.string(id == .network ? "Upload" : "Write"), value: PanelFormat.rate(secondary[index]))
+                .init(name: FanitoLocalization.string(id == .network ? "Download" : "Read"), value: primary[index].map { PanelFormat.rate($0) } ?? "—"),
+                .init(name: FanitoLocalization.string(id == .network ? "Upload" : "Write"), value: secondary[index].map { PanelFormat.rate($0) } ?? "—")
             ]
             x = (CGFloat(first + index) + 0.5) * step - (id == .storage ? 0.8 : 0)
         }
@@ -113,16 +114,17 @@ final class HistorySparkline: NSView {
     }
 
     private func drawGPU() {
-        guard primary.count > 1, let minValue = primary.min(), let maxValue = primary.max() else { return }
+        let values = primary.compactMap { $0 }
+        guard values.count > 1, let minValue = values.min(), let maxValue = values.max() else { return }
         let pad = (maxValue - minValue) * 0.15
         let range = max(0.001, maxValue - minValue + 2 * pad)
         func point(_ index: Int) -> CGPoint {
             CGPoint(x: CGFloat(first + index) * step,
-                    y: 1 + (bounds.height - 2) * (1 - (primary[index] - minValue + pad) / range))
+                    y: 1 + (bounds.height - 2) * (1 - (values[index] - minValue + pad) / range))
         }
         let path = NSBezierPath()
         path.move(to: point(0))
-        for index in primary.indices.dropFirst() { path.line(to: point(index)) }
+        for index in values.indices.dropFirst() { path.line(to: point(index)) }
         path.lineWidth = 1.5
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
@@ -148,7 +150,7 @@ final class HistorySparkline: NSView {
             let dim = hovered != nil && !lit ? 0.45 : 1.0
             let x = (CGFloat(column) + 0.5) * step
             for row in 0..<2 {
-                let rate = index < 0 ? 0 : (row == 0 ? primary[index] : secondary[index])
+                guard let rate = index < 0 ? 0 : (row == 0 ? primary[index] : secondary[index]) else { continue }
                 if rate < 1_000 {
                     (lit ? FanitoPalette.foreground.opacity(0.32) : FanitoPalette.track).setFill()
                 } else {
@@ -162,18 +164,22 @@ final class HistorySparkline: NSView {
     }
 
     private func drawDisk() {
-        let top = max(1_000_000, primary.max() ?? 0, secondary.max() ?? 0)
+        let top = max(1_000_000, primary.compactMap { $0 }.max() ?? 0, secondary.compactMap { $0 }.max() ?? 0)
         let width = max(1, step - 1.6)
         for index in dates.indices {
             let lit = index == hovered
             let dim = hovered != nil && !lit ? 0.45 : 1.0
-            let up = max(1, primary[index] / top * 12)
-            let down = max(1, secondary[index] / top * (bounds.height - 14))
             let x = CGFloat(first + index) * step
-            FanitoPalette.foreground.opacity(lit ? 1 : 0.72 * dim).setFill()
-            NSBezierPath(roundedRect: NSRect(x: x, y: 13 - up, width: width, height: up), xRadius: 1, yRadius: 1).fill()
-            FanitoPalette.foreground.opacity(lit ? 0.6 : 0.32 * dim).setFill()
-            NSBezierPath(roundedRect: NSRect(x: x, y: 14, width: width, height: down), xRadius: 1, yRadius: 1).fill()
+            if let read = primary[index] {
+                let up = max(1, read / top * 12)
+                FanitoPalette.foreground.opacity(lit ? 1 : 0.72 * dim).setFill()
+                NSBezierPath(roundedRect: NSRect(x: x, y: 13 - up, width: width, height: up), xRadius: 1, yRadius: 1).fill()
+            }
+            if let write = secondary[index] {
+                let down = max(1, write / top * (bounds.height - 14))
+                FanitoPalette.foreground.opacity(lit ? 0.6 : 0.32 * dim).setFill()
+                NSBezierPath(roundedRect: NSRect(x: x, y: 14, width: width, height: down), xRadius: 1, yRadius: 1).fill()
+            }
         }
     }
 }
