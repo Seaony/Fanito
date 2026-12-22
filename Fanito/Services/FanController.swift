@@ -110,7 +110,10 @@ final class FanController: ObservableObject {
     // MARK: - 模式
 
     /// 当前模式。
-    @Published private(set) var mode: Mode
+    @Published private(set) var mode: Mode {
+        // 冲刺只在强冷上跑：出错交还等任何离开强冷的情况都算冲刺结束
+        didSet { if mode != Self.boostMode { boost = nil } }
+    }
     var phase: ControlPhase { state.phase }
     var confirmedTargets: [Int: Int] { state.confirmedTargets }
     var isControlling: Bool { phase == .controlled }
@@ -165,6 +168,90 @@ final class FanController: ObservableObject {
         dismissedError = message
     }
 
+    // MARK: - 冲刺
+
+    /// 冲刺：先用强冷跑一会儿，到点回到原来的模式。不改保存的「上次模式」，中途退出后重新打开仍是原来的模式。
+    struct Boost {
+        fileprivate(set) var resume: Mode
+        fileprivate var until: TimeInterval
+        /// 从手动开始冲刺时，手动还剩多久交还 macOS；回到手动后接着走
+        fileprivate var manualRemaining: TimeInterval?
+    }
+
+    struct BoostProblem: Error { let message: String }
+
+    static let boostMode = Mode.preset(.builtIn(.strong))
+    /// 命令行和快捷指令能填的分钟数，最长一天。
+    static let boostMinutes = 1...1440
+    static let boostStartTimeout: TimeInterval = 60
+
+    @Published private(set) var boost: Boost? {
+        didSet { if boost == nil { boostTask?.cancel() } }
+    }
+    private var boostTask: Task<Void, Never>?
+    var boostRemaining: TimeInterval? { boost.map { max(0, $0.until - uptime) } }
+
+    /// 开始冲刺；已经在冲刺时改成从现在起再跑这么久。
+    func startBoost(minutes: Int) throws {
+        let seconds = Double(minutes) * 60
+        if boost != nil {
+            boost?.until = uptime + seconds
+        } else {
+            if let problem = serviceProblem() { throw BoostProblem(message: problem) }
+            guard !isQuitting, state.acceptsSelection else {
+                throw BoostProblem(message: FanitoLocalization.string("Fanito is still switching fan control. Try again in a moment."))
+            }
+            // 后台正等着重试的模式才是用户原来选的
+            let started = Boost(resume: lockoutResumable ?? mode, until: uptime + seconds,
+                                manualRemaining: manualRemaining ?? pausedHandBackRemaining)
+            setMode(Self.boostMode, boost: started)
+            guard boost != nil else {
+                throw BoostProblem(message: lastError ?? FanitoLocalization.string("Fan control was not confirmed."))
+            }
+        }
+        boostTask?.cancel()
+        boostTask = Task { [weak self, sleep] in
+            try? await sleep(seconds)
+            guard !Task.isCancelled else { return }
+            self?.endBoost()
+        }
+    }
+
+    /// 等冲刺真正生效（解锁风扇通常要几秒到十几秒）。一直没生效就取消并说明原因。
+    func waitUntilBoostTakesEffect() async throws {
+        let deadline = uptime + Self.boostStartTimeout
+        while boost != nil, uptime < deadline {
+            if isControlling { return }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        endBoost()
+        throw BoostProblem(message: lastError ?? FanitoLocalization.string("Fan control was not confirmed."))
+    }
+
+    /// 结束冲刺，回到原来的模式。
+    func endBoost() {
+        guard let boost, !isQuitting else { return }
+        self.boost = nil
+        switch boost.resume {
+        case .automatic:
+            setMode(.automatic, remembers: false)
+        case Self.boostMode:
+            // 本来就是强冷：继续跑，只补记冲刺期间没存的模式
+            if isControlling { persistConfirmedMode() }
+        default:
+            // 不走 setMode：到点恢复不是用户新选的模式，传感器或服务暂时不可用时也要离开强冷，交给对账重试或交还
+            if isControlling { state.transition(to: .applying) }
+            mode = boost.resume
+            state.beginRequest(.retrying)
+            scheduleHandBack()
+            pausedHandBackRemaining = boost.manualRemaining
+            resetCurveState()
+            recomputeTargets()
+            if onFreshSampleNeeded != nil { requestFreshSample() }
+            reconcile()
+        }
+    }
+
     // MARK: - 手动转速
 
     /// 手动百分比 0…100：0% 是风扇最低转速，100% 是最高转速。同步时所有风扇用它。
@@ -217,6 +304,7 @@ final class FanController: ObservableObject {
         didSet {
             defaults.set(automaticRestoreDuration.rawValue, forKey: FanPreferenceKey.automaticRestoreDuration)
             if mode == .manual { scheduleHandBack() }
+            boost?.manualRemaining = nil
         }
     }
     /// 到这个时间自动交还 macOS；只在手动模式有值，其余模式或「不自动交还」时为 nil。
@@ -341,6 +429,7 @@ final class FanController: ObservableObject {
         guard !id.isBuiltIn else { return }
         if mode == .preset(id) { selectAutomatic() }
         if lockoutResumable == .preset(id) { cancelLockoutRetry() }
+        if boost?.resume == .preset(id) { boost?.resume = .automatic }
         presetStore.deletePreset(id)
     }
 
@@ -592,6 +681,8 @@ final class FanController: ObservableObject {
 
     /// 放弃接管的原因；要等确认交还后才对用户说「已交还」。
     private var pendingHandBackReason: String?
+    /// 这次放弃的是冲刺：交还后不把「上次模式」改成自动。
+    private var handBackKeepsSavedMode = false
     /// 当前提示的来源，成功时只撤掉对应的那类提示。
     private(set) var errorKind: ErrorKind?
     /// 用户刚关掉的提示；同一条不再弹出，换了原因或成功后清掉。
@@ -685,7 +776,7 @@ final class FanController: ObservableObject {
     }
 
     /// 用户选了一个模式：记成新的期望，交给对账去执行。
-    private func setMode(_ newMode: Mode) {
+    private func setMode(_ newMode: Mode, boost newBoost: Boost? = nil, remembers: Bool = true) {
         guard !isQuitting, newMode == .automatic || state.acceptsSelection else { return }
         resumeForUserActionInDarkWake()
         cancelLockoutRetry()
@@ -710,13 +801,14 @@ final class FanController: ObservableObject {
             }
         }
         if controlEngaged, newMode != .automatic { state.transition(to: .applying) }
+        boost = newBoost
         mode = newMode
         explicitSelection = newMode != .automatic
         if !controlEngaged { state.transition(to: newMode == .automatic ? .released : .requested) }
         pendingHandBackReason = nil
         state.beginRequest(.hard)
         // 明确选了自动就马上记下，下次启动不再接管；其余模式要等硬件确认后才记（见 persistConfirmedMode）
-        if newMode == .automatic { persistConfirmedMode() }
+        if newMode == .automatic, remembers { persistConfirmedMode() }
         scheduleHandBack()
         resetCurveState()
         recomputeTargets()
@@ -1284,7 +1376,8 @@ final class FanController: ObservableObject {
     /// 放弃接管：期望改回自动、显示原因，对账会请求交还；确认交还后才告诉用户「已交还」。
     /// 被 SMC 拒绝（解锁一直不成功等）时，在后台按退避间隔自动重试原来的模式。
     private func giveUp(message: String, lockout: Bool) {
-        let resumable = mode
+        let resumable = boost?.resume ?? mode
+        handBackKeepsSavedMode = boost != nil
         Self.log.error("Giving up fan control: mode=\(Self.persistedToken(for: resumable), privacy: .private) lockout=\(lockout) failures=\(self.state.failures) driftRepairs=\(self.state.driftRepairs)")
         // 后台重试里的失败由重试自己接着排下一次，不能取消它
         if !inLockoutAttempt { cancelLockoutRetry(keepAttempt: true) }
@@ -1371,7 +1464,7 @@ final class FanController: ObservableObject {
         confirmedPercent = nil
         setMayHoldFans(false)
         refreshThermalDemand()
-        if mode == .automatic && !isQuitting && pendingHandBackReason != nil { persistConfirmedMode() }
+        if mode == .automatic && !isQuitting && pendingHandBackReason != nil && !handBackKeepsSavedMode { persistConfirmedMode() }
         if let reason = pendingHandBackReason {
             pendingHandBackReason = nil
             showError(FanitoLocalization.format("%@ The fans were handed back to macOS.", reason), kind: .write)
@@ -1405,8 +1498,9 @@ final class FanController: ObservableObject {
         }
     }
 
-    /// 硬件确认生效后才记下「上次模式」，下次启动据此恢复。
+    /// 硬件确认生效后才记下「上次模式」，下次启动据此恢复。冲刺是临时的，不记。
     private func persistConfirmedMode() {
+        guard boost == nil else { return }
         defaults.set(Self.persistedToken(for: mode), forKey: FanPreferenceKey.lastMode)
     }
 
@@ -1675,6 +1769,12 @@ final class FanController: ObservableObject {
             Self.log.notice("System will sleep: mode=\(Self.persistedToken(for: self.mode), privacy: .private) controlling=\(self.isControlling)")
             // 服务自己会在睡眠前交还风扇并拒绝睡眠中的写入；这边暂停对账和手动倒计时
             isPausedForSleep = true
+            // 睡着就不用再冲刺了：醒来直接恢复原来的模式
+            if let boost {
+                mode = boost.resume
+                self.boost = nil
+                pausedHandBackRemaining = boost.manualRemaining
+            }
             checkingWakeEpoch = nil
             isInDarkWake = false
             state.suspend(resuming: mode != .automatic)

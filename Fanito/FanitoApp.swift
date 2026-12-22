@@ -48,6 +48,13 @@ final class FanitoAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.openSettings() }
         }
+        BoostCommand.listen(for: fanController)
+    }
+
+    /// 快捷指令动作的入口。
+    static func boost(_ request: BoostCommand.Request) async throws {
+        guard let delegate = NSApp.delegate as? FanitoAppDelegate else { return }
+        if let problem = await BoostCommand.perform(request, on: delegate.fanController) { throw BoostIntentError(message: problem) }
     }
 
     @objc private func togglePanel(_ sender: NSStatusBarButton) {

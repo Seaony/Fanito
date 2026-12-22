@@ -58,6 +58,7 @@ If the previous service is enabled but refuses the connection after an update, F
 
 - **Temperature curves.** Choose **Quiet**, **Balanced** or **Strong Cooling** in the panel. In **Fans**, drag points on a curve to change how quickly the fans speed up as temperatures rise. Click the curve to add a point, or click a point to enter exact values. You can also create one custom preset.
 - **Manual control.** Select Manual, drag a fan speed bar and release to apply the percentage shown beside the fan name. Ticks mark 25%, 50% and 75%, with 1% adjustments down to the fan’s minimum speed at 0%. Click the lock between the bars to switch between linked and independent adjustments. Closing the lock applies the left fan’s percentage to both. In **Settings → Fans → Hand back to macOS**, choose 15 minutes, 30 minutes, 1 hour or Never.
+- **Boost.** Before a build or an AI job, run Strong Cooling for a while, then return to the mode you were using. Add **Start Boost** and **End Boost** in Shortcuts, or run `/Applications/Fanito.app/Contents/MacOS/Fanito --boost 10` in Terminal (minutes, 1 to 1440) and `--boost off` to end early. The command needs Fanito to be running. The panel shows the time left and an End button. Choosing a mode yourself or putting the Mac to sleep ends the boost, and reopening Fanito restores your original mode.
 
 Fanito checks the active curve roughly every two seconds, even with a five-second panel refresh interval.
 

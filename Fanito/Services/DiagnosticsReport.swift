@@ -536,6 +536,7 @@ enum DiagnosticsReport {
             "Running helper build: \(build)\(queried)",
             "Helper label: \(FanitoService.helperBundleID)",
             "Requested mode: \(modeName(controller.mode))",
+            "Boost: \(controller.boost.map { "resumes \(modeName($0.resume)) in \(number(controller.boostRemaining, " s", digits: 0))" } ?? "off")",
             "Control phase: \(controller.phase.rawValue)",
             "Active mode (hardware confirmed): \(controller.phase == .controlled ? modeName(controller.activeMode) : unavailable)",
             "Control temperature: \(number(controller.controlTemperature, " C"))",

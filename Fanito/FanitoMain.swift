@@ -3,13 +3,16 @@ import AppKit
 @main
 enum FanitoMain {
     static func main() {
-        // 命令行导出：不起界面、不建风扇控制器、不连控制服务，写完报告就退出（App 打不开时的出口）
+        // 命令行导出和冲刺：不起界面、不建风扇控制器、不连控制服务，写完报告就退出（App 打不开时的出口）
         let arguments = CommandLine.arguments
         if let flag = arguments.firstIndex(of: "--export-sensor-fixture") {
             exitAfterExportingFixture(to: arguments.dropFirst(flag + 1).first)
         }
         if let flag = arguments.firstIndex(of: "--export-diagnostics") {
             exitAfterExportingDiagnostics(to: arguments.dropFirst(flag + 1).first)
+        }
+        if let flag = arguments.firstIndex(of: "--boost") {
+            BoostCommand.runFromCommandLine(argument: arguments.dropFirst(flag + 1).first)
         }
         let app = NSApplication.shared
         // 单元测试只跑事件循环，不创建采样器、风扇控制器或菜单栏。

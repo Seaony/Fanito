@@ -20,6 +20,8 @@ final class FanControlSection: NSView {
     private let summary = fanText(11)
     private let targets = fanText(11, digits: true)
     private let spinner = NSProgressIndicator()
+    private let bolt = NSImageView()
+    private let endBoost: PanelButton
     private let sync: PanelButton
     private var showsSync = false
     private var service: FanServiceCard?
@@ -36,6 +38,7 @@ final class FanControlSection: NSView {
             guard let fanController, fanController.mode == .manual else { return }
             fanController.setSyncManualFans(!fanController.syncManualFans)
         }
+        endBoost = PanelButton(title: "", size: 11, radius: 6) { [weak fanController] in fanController?.endBoost() }
         super.init(frame: NSRect(x: 0, y: 0, width: 368, height: 0))
         sync.pressScale = 1
         sync.imagePosition = .imageOnly
@@ -48,7 +51,10 @@ final class FanControlSection: NSView {
         spinner.isDisplayedWhenStopped = false
         disclosures.sizingOptions = []
         clipsToBounds = true
-        for child in [missing, picker, summary, targets, spinner, disclosures, sync] { addSubview(child) }
+        bolt.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+        bolt.contentTintColor = FanitoPalette.foreground
+        for child in [missing, picker, summary, targets, spinner, bolt, disclosures, sync, endBoost] { addSubview(child) }
     }
 
     @available(*, unavailable)
@@ -221,8 +227,7 @@ final class FanControlSection: NSView {
         guard countdownTimer == nil else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self, self.controller.phase == .controlled, self.controller.activeMode == .manual,
-                      let remaining = self.controller.manualRemaining else {
+                guard let self, let remaining = self.remaining else {
                     timer.invalidate()
                     self?.countdownTimer = nil
                     return
@@ -235,6 +240,20 @@ final class FanControlSection: NSView {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    /// 说明行右侧的倒计时：冲刺还剩多久，或手动多久后交还。硬件确认生效后才显示。
+    private var remaining: TimeInterval? {
+        guard controller.phase == .controlled else { return nil }
+        return controller.boostRemaining ?? controller.manualRemaining
+    }
+
+    private func modeTitle(_ mode: FanController.Mode) -> String {
+        switch mode {
+        case .automatic: FanitoLocalization.string("Auto")
+        case .manual: FanitoLocalization.string("Manual")
+        case .preset(let id): controller.presets.first { $0.id == id }?.modeTitle ?? ""
+        }
+    }
+
     /// 区分用户选择的模式和硬件已确认的模式。交还、等待授权或写入失败时不误报。
     private func updateInfo(at top: CGFloat) -> CGFloat {
         let phase = controller.phase
@@ -242,10 +261,16 @@ final class FanControlSection: NSView {
         var text = ""
         var trailing = ""
         var highlight: String?
-        let remaining = phase == .controlled && controller.mode == .manual && controller.activeMode == .manual
-            ? controller.manualRemaining : nil
+        let remaining = remaining
         if remaining == nil { stopCountdown() }
+        let boost = controller.boost
         switch (phase, controller.mode) {
+        case (.controlled, _) where boost != nil, (.applying, _) where boost != nil:
+            text = FanitoLocalization.format("Boosting, then back to %@", modeTitle(boost?.resume ?? .automatic))
+            if let remaining {
+                trailing = Self.countdown(remaining)
+                startCountdown()
+            }
         case (.released, .automatic):
             text = FanitoLocalization.string("macOS adjusts on its own; fans may stop when it is cool")
         case (.controlled, .preset(let id)) where controller.activeMode == .preset(id):
@@ -273,13 +298,28 @@ final class FanControlSection: NSView {
         }
         summary.isHidden = text.isEmpty
         targets.isHidden = trailing.isEmpty
-        guard !text.isEmpty || !trailing.isEmpty else { return top }
+        bolt.isHidden = boost == nil || text.isEmpty
+        endBoost.isHidden = boost == nil
+        guard !text.isEmpty || !trailing.isEmpty || boost != nil else { return top }
+        var right = bounds.width - 2
+        // 有「结束」按钮时文字上移一点和它对齐，整行高度不变，冲刺开始和结束时面板不跳
+        let y = top + (boost == nil ? 8 : 6)
+        if boost != nil {
+            endBoost.title = FanitoLocalization.string("End")
+            endBoost.setAccessibilityLabel(FanitoLocalization.string("End Boost"))
+            endBoost.sizeToFit()
+            let size = NSSize(width: max(36, endBoost.frame.width + 8), height: 18)
+            endBoost.frame = NSRect(x: bounds.width - size.width, y: top + 4, width: size.width, height: size.height)
+            right = endBoost.frame.minX - 8
+        }
+        let left: CGFloat = bolt.isHidden ? 2 : 16
+        bolt.frame = NSRect(x: 0, y: y, width: 14, height: 14)
         targets.stringValue = trailing
         targets.sizeToFit()
         let rightWidth = trailing.isEmpty ? 0 : min(bounds.width - 30, max(remaining == nil ? 0 : 64, targets.frame.width))
         targets.alignment = .right
-        targets.frame = NSRect(x: bounds.width - 2 - rightWidth, y: top + 8, width: rightWidth, height: 14)
-        spinner.frame = NSRect(x: targets.frame.minX - 15, y: top + 9, width: 12, height: 12)
+        targets.frame = NSRect(x: right - rightWidth, y: y, width: rightWidth, height: 14)
+        spinner.frame = NSRect(x: targets.frame.minX - 15, y: y + 1, width: 12, height: 12)
         let line = NSMutableAttributedString(string: text, attributes: [
             .font: NSFont.fanito(ofSize: 11), .foregroundColor: FanitoPalette.foregroundSecondary
         ])
@@ -291,11 +331,11 @@ final class FanControlSection: NSView {
             }
         }
         summary.attributedStringValue = line
-        let width = bounds.width - 4 - rightWidth - (applying ? 17 : 0) - (trailing.isEmpty ? 0 : 8)
+        let width = right - left - rightWidth - (applying ? 17 : 0) - (trailing.isEmpty ? 0 : 8)
         let measured = summary.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 32)).height ?? 14
         let height = min(28, max(14, ceil(measured)))
-        summary.frame = NSRect(x: 2, y: top + 8, width: width, height: height)
-        return summary.frame.maxY
+        summary.frame = NSRect(x: left, y: y, width: width, height: height)
+        return top + 8 + height
     }
 }
 

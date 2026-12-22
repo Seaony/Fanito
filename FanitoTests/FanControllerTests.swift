@@ -1307,6 +1307,250 @@ final class FanControllerTests: XCTestCase {
 
     private static let restartAdvice = FanitoLocalization.string("The SMC still refuses fan writes. Restarting your Mac clears it.")
 
+    // MARK: 冲刺
+
+    /// 冲刺的计时由测试放行，其余短等待照常走。键是冲刺秒数。
+    private func makeBoostController(_ timers: [TimeInterval: Gate],
+                                     clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) async throws -> FanController {
+        sampleClock = clock
+        let controller = FanController(helper: helper, serviceManager: service, defaults: defaults, clock: clock, sleep: { delay in
+            if let timer = timers[delay] { await timer.wait() } else { try await Task.sleep(for: .seconds(delay)) }
+        })
+        try await waitUntil { controller.serviceState == .ready }
+        return controller
+    }
+
+    func testBoostRunsStrongThenReturnsWithoutReplacingSavedMode() async throws {
+        let timer = Gate()
+        let controller = try await makeBoostController([600: timer])
+        try await engage(controller, .builtIn(.quiet))
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+        XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), "preset:builtin:quiet", "中途退出后应回到原来的模式")
+        let writes = helper.writes.count
+
+        timer.open()
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.quiet)) }
+        XCTAssertNil(controller.boost)
+        XCTAssertGreaterThan(helper.writes.count, writes)
+        XCTAssertLessThan(try XCTUnwrap(helper.writes.last?[0]), try XCTUnwrap(helper.writes[writes - 1][0]))
+    }
+
+    func testBoostFromAutomaticHandsBackWhenEnded() async throws {
+        let controller = try await makeReadyController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+        controller.endBoost()
+        try await waitUntil { controller.phase == .released }
+        XCTAssertEqual(controller.mode, .automatic)
+        XCTAssertEqual(helper.restores, 1)
+    }
+
+    func testStartingBoostAgainMovesTheDeadlineAndKeepsTheOriginalMode() async throws {
+        let first = Gate(), second = Gate()
+        let controller = try await makeBoostController([600: first, 1200: second])
+        try await engage(controller, .builtIn(.balanced))
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+        try controller.startBoost(minutes: 20)
+        XCTAssertEqual(try XCTUnwrap(controller.boostRemaining), 1200, accuracy: 5)
+        first.open()
+        await settle()
+        XCTAssertNotNil(controller.boost, "先前的计时不能提前结束延长后的冲刺")
+        second.open()
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.balanced)) }
+    }
+
+    func testChoosingAModeDuringBoostIsNotUndoneByTheTimer() async throws {
+        for (token, choose) in [("preset:builtin:quiet", { (c: FanController) in c.selectPreset(.builtIn(.quiet)) }),
+                                ("preset:builtin:strong", { c in c.selectPreset(.builtIn(.strong)) })] {
+            let timer = Gate()
+            let controller = try await makeBoostController([600: timer])
+            try await engage(controller, .builtIn(.balanced))
+            try controller.startBoost(minutes: 10)
+            try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+            choose(controller)
+            let chosen = controller.mode
+            try await waitUntil { controller.activeMode == chosen }
+            timer.open()
+            await settle()
+            XCTAssertEqual(controller.mode, chosen)
+            XCTAssertNil(controller.boost)
+            XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), token)
+        }
+    }
+
+    func testBoostFromManualResumesTheRemainingHandBackTime() async throws {
+        var now = ProcessInfo.processInfo.systemUptime
+        let boost = Gate(), manual = Gate()
+        let controller = try await makeBoostController([600: boost, 900: manual], clock: { now })
+        controller.automaticRestoreDuration = .fifteenMinutes
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        controller.selectManual()
+        try await waitUntil { controller.activeMode == .manual }
+        for _ in 0..<10 {
+            now += 2
+            controller.update(with: snapshot(fans: [fan(0, manual: true), fan(1, manual: true)], forceTest: true))
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+        XCTAssertNil(controller.handBackDeadline)
+        manual.open()
+        await settle()
+        XCTAssertNotNil(controller.boost, "手动的交还计时不能打断冲刺")
+        now += 1
+        controller.update(with: snapshot(fans: [fan(0, manual: true), fan(1, manual: true)], forceTest: true))
+        boost.open()
+        try await waitUntil { controller.activeMode == .manual }
+        XCTAssertEqual(try XCTUnwrap(controller.manualRemaining), 880, accuracy: 1)
+    }
+
+    func testSleepEndsBoostAndWakeRestoresTheOriginalMode() async throws {
+        for original in [FanController.Mode.automatic, .preset(.builtIn(.quiet))] {
+            let controller = try await makeReadyController()
+            controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+            if case .preset(let id) = original { try await engage(controller, id) }
+            try controller.startBoost(minutes: 10)
+            try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+            controller.handlePowerEvent(.willSleep)
+            XCTAssertNil(controller.boost)
+            XCTAssertEqual(controller.mode, original)
+            let writes = helper.writes.count
+            controller.handlePowerEvent(.didWake(.full))
+            controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+            if original == .automatic {
+                try await Task.sleep(for: .milliseconds(2200))
+                XCTAssertEqual(helper.writes.count, writes, "原来是自动，醒来不该再接管")
+                XCTAssertEqual(controller.phase, .released)
+            } else {
+                try await waitUntil(timeout: 10) { controller.activeMode == original }
+            }
+        }
+    }
+
+    /// 冲刺途中 SMC 拒绝写入：后台重试的是原来的模式，不是冲刺。
+    func testLockoutDuringBoostRetriesTheOriginalMode() async throws {
+        let retry = Gate()
+        let controller = try await makeBoostController([30: retry])
+        try await engage(controller, .builtIn(.quiet))
+        helper.queueWrites(FakeFailure.lockout, nil)
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.mode == .automatic && controller.phase == .released }
+        XCTAssertNil(controller.boost)
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        retry.open()
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.quiet)) }
+    }
+
+    func testBoostLeavesStrongEvenIfTheOriginalSensorIsGone() async throws {
+        let controller = try await makeReadyController()
+        let id = try XCTUnwrap(controller.createPreset())
+        var curve = try XCTUnwrap(controller.curve(for: id))
+        try await engage(controller, id)
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+        curve.sensor = .ssd
+        controller.updateCurve(curve, for: id)
+        controller.endBoost()
+        XCTAssertEqual(controller.mode, .preset(id))
+        XCTAssertNotEqual(controller.phase, .controlled, "没有温度时不能显示已生效")
+    }
+
+    func testDeletingTheOriginalPresetDuringBoostEndsInAutomatic() async throws {
+        let controller = try await makeReadyController()
+        let id = try XCTUnwrap(controller.createPreset())
+        try await engage(controller, id)
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+        controller.deletePreset(id)
+        XCTAssertEqual(controller.mode, .preset(.builtIn(.strong)))
+        controller.endBoost()
+        try await waitUntil { controller.phase == .released }
+        XCTAssertEqual(controller.mode, .automatic)
+    }
+
+    func testPanelEndButtonAppearsOnlyDuringBoostAndReturnsToTheOriginalMode() async throws {
+        let controller = try await makeReadyController()
+        try await engage(controller, .builtIn(.balanced))
+        let section = FanControlSection(fanController: controller)
+        section.refresh(active: true)
+        defer { section.refresh(active: false) }
+        let title = FanitoLocalization.string("End Boost")
+        func endButton() -> PanelButton? {
+            section.subviews.compactMap { $0 as? PanelButton }.first { !$0.isHidden && $0.accessibilityLabel() == title }
+        }
+        XCTAssertNil(endButton())
+        let height = section.frame.height
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+        section.refresh(active: true)
+        XCTAssertEqual(section.frame.height, height, "冲刺开始时面板不能跳高")
+        try XCTUnwrap(endButton()).performClick(nil)
+        XCTAssertEqual(controller.mode, .preset(.builtIn(.balanced)))
+        section.refresh(active: true)
+        XCTAssertNil(endButton())
+    }
+
+    func testFailedBoostKeepsTheSavedMode() async throws {
+        let controller = try await makeReadyController()
+        try await engage(controller, .builtIn(.balanced))
+        helper.queueWrites(FakeFailure.smc)
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.mode == .automatic && controller.phase == .released }
+        XCTAssertNotNil(controller.lastError)
+        XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), "preset:builtin:balanced")
+    }
+
+    func testEndingBoostFromAutomaticKeepsTheSavedMode() async throws {
+        defaults.set("preset:builtin:balanced", forKey: FanPreferenceKey.lastMode)
+        defaults.set(FanLaunchBehavior.handBackToSystem.rawValue, forKey: FanPreferenceKey.launchBehavior)
+        let controller = try await makeReadyController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        XCTAssertEqual(controller.mode, .automatic)
+        try controller.startBoost(minutes: 10)
+        try await waitUntil { controller.activeMode == .preset(.builtIn(.strong)) }
+        controller.endBoost()
+        try await waitUntil { controller.phase == .released }
+        XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), "preset:builtin:balanced")
+    }
+
+    func testBoostReportsSuccessOnlyAfterItTakesEffect() async throws {
+        let controller = try await makeReadyController()
+        try await engage(controller, .builtIn(.balanced))
+        helper.queueWrites(FakeFailure.smc)
+        let problem = await BoostCommand.perform(.start(minutes: 10), on: controller)
+        XCTAssertNotNil(problem)
+        XCTAssertNil(controller.boost)
+
+        try await waitUntil { controller.phase == .released }
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        let second = await BoostCommand.perform(.start(minutes: 10), on: controller)
+        XCTAssertNil(second)
+        XCTAssertEqual(controller.activeMode, .preset(.builtIn(.strong)))
+    }
+
+    func testBoostReportsWhyItCannotStart() async throws {
+        service.status = .notRegistered
+        let controller = makeController()
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        let problem = await BoostCommand.perform(.start(minutes: 10), on: controller)
+        XCTAssertNotNil(problem)
+        XCTAssertNil(controller.boost)
+        XCTAssertEqual(controller.mode, .automatic)
+        let ended = await BoostCommand.perform(.end, on: controller)
+        XCTAssertNil(ended)
+    }
+
+    func testBoostArgumentAcceptsMinutesOrOff() {
+        XCTAssertEqual(BoostCommand.Request(argument: "10"), .start(minutes: 10))
+        XCTAssertEqual(BoostCommand.Request(argument: "off"), .end)
+        for bad in [nil, "", "0", "-5", "abc", "99999999999999999999", "9223372036854775807"] {
+            XCTAssertNil(BoostCommand.Request(argument: bad), bad ?? "nil")
+        }
+    }
+
     /// 后台重试用的时钟：第一次等待挂住，等首次失败的交还做完再放行；之后的等待立刻返回并推进时钟。
     private final class LockoutClock {
         var now = 100.0

@@ -96,7 +96,10 @@ final class LocalizationTests: XCTestCase {
                     regex.matches(in: source as String, range: NSRange(location: 0, length: source.length))
                         .map { source.substring(with: $0.range(at: 1)) }
                 }
-                literals.formUnion(matches(quoted))
+                // 快捷指令的参数摘要写成 \(\.$名字)，编译时的键是 ${名字}
+                literals.formUnion(matches(quoted).map {
+                    $0.replacingOccurrences(of: #"\\\(\\\.\$(\w+)\)"#, with: "\\${$1}", options: .regularExpression)
+                })
                 for key in matches(calls) {
                     XCTAssertTrue(keys.contains(key), "\(url.lastPathComponent) 缺少 \(key)")
                 }
