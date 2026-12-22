@@ -172,6 +172,33 @@ final class SystemMonitorTests: XCTestCase {
         }
     }
 
+    func testProcessRankingStaysHiddenUntilItsFirstReading() async throws {
+        // 机器极忙时 ps 几十秒才返回，展开的排行曾经只剩标题和一大片空白
+        defaults.set(false, forKey: PreferenceKey.showTemperature)
+        start(ScriptedSampler([sample(0)]))
+        let controller = FanController(helper: helper, serviceManager: FakeServiceManager(), defaults: defaults)
+        monitor.setPanelVisible(true)
+        defer { monitor.setPanelVisible(false) }
+        let stalled = DispatchSemaphore(value: 0)
+        let reading = ProcessCPU.group([.init(pid: 1, percent: 50, path: "/sbin/launchd")], cores: 8)
+        let content = ContentView(monitor: monitor, fanController: controller,
+                                  updates: UpdateController(bundle: Bundle(for: Self.self)),
+                                  processSampler: ProcessUsageSampler { stalled.wait(); stalled.signal(); return reading },
+                                  openSettings: {})
+        content.start(maxHeight: 1200)
+        defer { stalled.signal(); content.stop() }
+        let scroll = try XCTUnwrap(content.subviews.compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTUnwrap(scroll.documentView as? PanelDocument)
+        let section = try XCTUnwrap(document.subviews.compactMap { $0 as? ProcessSection }.first)
+        let full = document.frame.height
+        try await waitUntil(timeout: 3) { section.isHidden }
+        let hidden = document.frame.height
+        XCTAssertLessThan(hidden, full)
+        stalled.signal()
+        try await waitUntil(timeout: 3) { !section.isHidden && section.data != nil }
+        XCTAssertGreaterThan(document.frame.height, hidden)
+    }
+
     func testNetworkReadoutKeepsBothRatesWhenUnitsChange() async throws {
         var first = sample(0)
         first.network.downloadBytesPerSecond = 38_000

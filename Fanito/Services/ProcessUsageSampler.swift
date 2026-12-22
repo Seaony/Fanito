@@ -170,13 +170,18 @@ nonisolated enum ProcessCPU {
 /// 只在面板打开时每 2 秒跑一次 ps，关面板就停
 final class ProcessUsageSampler {
     private var task: Task<Void, Never>?
+    private let read: @Sendable () -> ProcessCPUSnapshot?
     var onUpdate: ((ProcessCPUSnapshot) -> Void)?
+
+    init(read: @escaping @Sendable () -> ProcessCPUSnapshot? = { ProcessCPU.read() }) {
+        self.read = read
+    }
 
     func start() {
         guard task == nil else { return }
-        task = Task { [weak self] in
+        task = Task { [weak self, read] in
             while !Task.isCancelled {
-                let snapshot = await Task.detached(priority: .utility) { ProcessCPU.read() }.value
+                let snapshot = await Task.detached(priority: .utility) { read() }.value
                 guard !Task.isCancelled else { return }
                 if let snapshot { self?.onUpdate?(snapshot) }
                 try? await Task.sleep(for: .seconds(2))

@@ -17,7 +17,7 @@ final class ProcessSection: NSView {
     private static let listTop: CGFloat = 50
 
     private let monitor: SystemMonitor
-    private let sampler = ProcessUsageSampler()
+    private let sampler: ProcessUsageSampler
     private let header = ProcessHeaderButton()
     private let title = NSTextField(labelWithString: "")
     private let appsLabel = NSTextField(labelWithString: "")
@@ -41,13 +41,18 @@ final class ProcessSection: NSView {
     /// 指针停在列表或份额条上时先存着新读数，移开再换，避免行换位后点到别的应用的「退出」，提示也不会跳成别的应用。
     private var pending: ProcessCPUSnapshot?
     private(set) var expanded: Bool
+    /// 打开面板 1 秒后还没有第一次读数。机器极忙时 ps 会卡几十秒，这期间整块不展示；平时零点几秒就读到，不藏，免得面板每次打开都跳一下高度
+    private(set) var unread = false
+    private var unreadCheck: Task<Void, Never>?
+    var onUnreadChange: (() -> Void)?
     private var active = false
     private var language: AppLanguage?
     private var dataRevision = 0
     private var renderedRevision = -1
 
-    init(monitor: SystemMonitor) {
+    init(monitor: SystemMonitor, sampler: ProcessUsageSampler = ProcessUsageSampler()) {
         self.monitor = monitor
+        self.sampler = sampler
         expanded = UserDefaults.standard.bool(forKey: PreferenceKey.processListExpanded)
         super.init(frame: NSRect(x: 0, y: 0, width: 368, height: Self.collapsedHeight))
         wantsLayer = true
@@ -125,6 +130,8 @@ final class ProcessSection: NSView {
             guard self.active else { return }
             self.active = false
             sampler.stop()
+            unreadCheck?.cancel()
+            unread = false
             data = nil
             pending = nil
             dataRevision += 1
@@ -138,6 +145,12 @@ final class ProcessSection: NSView {
         if !self.active {
             self.active = true
             sampler.start()
+            unreadCheck = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, data == nil else { return }
+                unread = true
+                onUnreadChange?()
+            }
         }
         render(animated: window?.isVisible == true)
     }
@@ -147,6 +160,9 @@ final class ProcessSection: NSView {
         data = snapshot
         dataRevision += 1
         render(animated: true)
+        guard unread else { return }
+        unread = false
+        onUnreadChange?()
     }
 
     private var pointerInList: Bool {

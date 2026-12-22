@@ -163,14 +163,14 @@ final class ContentView: NSView {
     var onResize: ((CGFloat) -> Void)?
 
     init(monitor: SystemMonitor, fanController: FanController, updates: UpdateController,
-         openSettings: @escaping () -> Void) {
+         processSampler: ProcessUsageSampler = ProcessUsageSampler(), openSettings: @escaping () -> Void) {
         self.monitor = monitor
         self.fanController = fanController
         self.updates = updates
         fans = FanControlSection(fanController: fanController)
         temperature = TemperatureSection(monitor: monitor)
         system = SystemSection(monitor: monitor)
-        processes = ProcessSection(monitor: monitor)
+        processes = ProcessSection(monitor: monitor, sampler: processSampler)
         footer = PanelFooter(openSettings: openSettings)
         header = PanelHeader(updates: updates)
         super.init(frame: NSRect(x: 0, y: 0, width: 400, height: 720))
@@ -192,6 +192,7 @@ final class ContentView: NSView {
         temperature.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(chartResized),
                                                name: NSView.frameDidChangeNotification, object: temperature)
+        processes.onUnreadChange = { [weak self] in self?.scheduleRefresh() }
         processes.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(fansResized),
                                                name: NSView.frameDidChangeNotification, object: processes)
@@ -254,11 +255,12 @@ final class ContentView: NSView {
         // 设置里关掉的区块不显示，CPU 占用排行关掉时也不再跑 ps。
         let defaults = UserDefaults.standard
         temperature.isHidden = !(defaults.object(forKey: PreferenceKey.showTemperature) as? Bool ?? true)
-        processes.isHidden = !(defaults.object(forKey: PreferenceKey.showProcessList) as? Bool ?? true)
+        let showsProcesses = defaults.object(forKey: PreferenceKey.showProcessList) as? Bool ?? true
         fans.refresh(active: true)
         temperature.refresh(active: !temperature.isHidden)
         system.refresh(active: true)
-        processes.refresh(active: !processes.isHidden)
+        processes.refresh(active: showsProcesses)
+        processes.isHidden = !showsProcesses || processes.unread
         arrange()
     }
 
