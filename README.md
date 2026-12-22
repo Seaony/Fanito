@@ -69,7 +69,7 @@ Fanito needs no account and collects no usage analytics. It stores preferences i
 
 ## Build and test
 
-Use Xcode 26.6 or later. Fanito uses AppKit and Core Animation, with native SwiftUI animations for numeric readings, button feedback, segment selection, and expanding or collapsing content. These transitions respect the macOS Reduce Motion setting.
+Use Xcode 26.6 or later. Fanito uses AppKit and Core Animation, which also rolls the digits in numeric readings, with native SwiftUI animations for button feedback, segment selection, and expanding or collapsing content. These transitions respect the macOS Reduce Motion setting.
 
 ```sh
 git clone https://github.com/Seaony/Fanito.git

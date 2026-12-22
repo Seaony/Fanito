@@ -69,7 +69,7 @@ Fanito 无需账号，不收集使用统计。设置保存在 macOS 偏好设置
 
 ## 构建与测试
 
-Fanito 使用 AppKit 和 Core Animation，读数、按钮反馈、分段切换和内容展开收起使用 SwiftUI 原生动画。这些过渡遵循 macOS 的「减少动态效果」设置。使用 Xcode 26.6 或更新版本构建。
+Fanito 使用 AppKit 和 Core Animation，读数的逐位滚动也由 Core Animation 播放，按钮反馈、分段切换和内容展开收起使用 SwiftUI 原生动画。这些过渡遵循 macOS 的「减少动态效果」设置。使用 Xcode 26.6 或更新版本构建。
 
 ```sh
 git clone https://github.com/Seaony/Fanito.git

@@ -136,23 +136,59 @@ final class AppKitPanelTests: XCTestCase {
         XCTAssertFalse(MenuBarNetworkPulse.hasCachedStreamFrames, "移出图层后应释放双层网速帧缓存")
     }
 
-    func testRPMUsesOneSwiftUIHostAcrossUpdates() throws {
+    func testRPMReusesOneLabelAcrossUpdates() throws {
         let card = FanReadoutCard(frame: NSRect(x: 0, y: 0, width: 172, height: FanReadoutCard.height))
-        let host = try XCTUnwrap(card.subviews.compactMap { $0 as? NSHostingView<NumericReadout> }.first)
+        let label = try XCTUnwrap(card.subviews.compactMap { $0 as? NumericLabel }.first)
         for rpm in [2871, 2872, 2900, 0] {
             let fan = FanUsage(index: 0, name: "Fan", revolutionsPerMinute: Double(rpm), minimumRPM: 1000, maximumRPM: 5000)
             card.update(fan: fan, count: 1, target: nil, mirrored: false, active: false)
-            XCTAssertTrue(host.superview === card)
-            XCTAssertEqual(host.rootView.value, String(rpm))
+            XCTAssertTrue(label.superview === card)
+            XCTAssertEqual(label.stringValue, String(rpm))
             XCTAssertTrue(card.accessibilityLabel()?.contains("\(rpm) rpm") == true)
         }
     }
 
-    func testNumericReadoutRecolorsUnchangedValues() {
+    func testNumericReadoutRecolorsUnchangedValues() throws {
         let label = NumericLabel(font: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold))
-        label.setNumericText("9°")
+        label.setNumericText("9°", color: .systemRed)
+        let glyph = try XCTUnwrap(label.layer?.sublayers?.first)
+        let before = glyph.contents as AnyObject
         label.setNumericText("9°", color: .systemGreen)
-        XCTAssertEqual(label.rootView.color, .systemGreen)
+        let after = try XCTUnwrap(label.layer?.sublayers?.first?.contents) as AnyObject
+        XCTAssertFalse(before === after)
+        XCTAssertEqual(label.layer?.sublayers?.count, 2)
+    }
+
+    func testDigitsRollOnAStandardResolutionDisplay() {
+        // 普通外接屏上最轻的一级模糊几乎不扩散，卷积核的整数系数曾经溢出，一打开面板就闪退
+        final class StandardWindow: NSWindow { override var backingScaleFactor: CGFloat { 1 } }
+        let window = StandardWindow(contentRect: NSRect(x: -30000, y: 0, width: 80, height: 40), styleMask: .borderless,
+                                    backing: .buffered, defer: false)
+        for size in [10.0, 11, 12, 24] {
+            let label = NumericLabel(font: .monospacedDigitSystemFont(ofSize: size, weight: .semibold))
+            window.contentView?.addSubview(label)
+            label.setNumericText("48 W")
+            label.setNumericText("51 W")
+            XCTAssertEqual(label.stringValue, "51 W")
+        }
+    }
+
+    func testRollingDigitsLeaveNoOldLayersBehind() async throws {
+        // 0.3 秒采样时上一次还没滚完，新值又来了。旧字必须各自滚完移除，不能越积越多
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: 0, width: 80, height: 30), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        let label = NumericLabel(font: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold))
+        window.contentView?.addSubview(label)
+        for value in ["1234", "998", "1002", "76", "2150"] {
+            label.setNumericText(value)
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while label.layer?.sublayers?.count != 4, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(label.layer?.sublayers?.count, 4)
+        XCTAssertEqual(label.stringValue, "2150")
     }
 
     func testPanelStaysOnSecondaryDisplayAndGrowsDownward() {

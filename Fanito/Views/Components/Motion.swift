@@ -52,58 +52,25 @@ enum FanitoMotion {
     }
 }
 
-private struct FanitoNumericTransition: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let value: String
+/// 面板和设置里单独一段的读数。左右各留 2pt，和 NSTextField 的文字边距一致；靠右的不改自己的宽度
+final class NumericLabel: RollingText {
+    private let font: NSFont
+    private var color: NSColor
+    var stringValue: String { text.string }
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if reduceMotion {
-            content
-        } else {
-            content
-                .contentTransition(.numericText())
-                .environment(\.contentTransitionAddsDrawingGroup, true)
-                .animation(.easeOut(duration: 0.24), value: value)
-        }
-    }
-}
-
-extension View {
-    func fanitoNumericTransition(_ value: String) -> some View {
-        modifier(FanitoNumericTransition(value: value))
-    }
-}
-
-struct NumericReadout: View {
-    let font: NSFont
-    let color: NSColor
-    let value: String
-
-    var body: some View {
-        Text(verbatim: value)
-            .font(Font(font))
-            .foregroundStyle(Color(nsColor: color))
-            .lineLimit(1)
-            .fanitoNumericTransition(value)
-            // 面板按 NSTextField 左右各 2pt 的文字边距定位，提醒阈值在固定宽度内靠右。
-            .padding(.horizontal, 2)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-}
-
-final class NumericLabel: NSHostingView<NumericReadout> {
-    var stringValue: String { rootView.value }
-
-    convenience init(font: NSFont, color: NSColor = FanitoPalette.foreground) {
-        self.init(rootView: NumericReadout(font: font, color: color, value: ""))
-        sizingOptions = [.intrinsicContentSize]
+    init(font: NSFont, color: NSColor = FanitoPalette.foreground, trailing: Bool = false) {
+        self.font = font
+        self.color = color
+        super.init(inset: 2, trailing: trailing)
     }
 
-    func setNumericText(_ value: String, color: NSColor? = nil, fit: Bool = true) {
-        let nextColor = color ?? rootView.color
-        guard value != rootView.value || nextColor != rootView.color else { return }
-        rootView = NumericReadout(font: rootView.font, color: nextColor, value: value)
-        if fit { setFrameSize(intrinsicContentSize) }
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityValue() -> Any? { stringValue }
+
+    func setNumericText(_ value: String, color: NSColor? = nil) {
+        self.color = color ?? self.color
+        setText(NSAttributedString(string: value, attributes: [.font: font, .foregroundColor: self.color]))
+        if !trailing { setFrameSize(intrinsicContentSize) }
     }
 }

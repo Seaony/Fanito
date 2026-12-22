@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 
 /// 同行共用标题与小图基线。只让小图响应悬停位置的改变。
 final class SystemBlockView: NSView {
@@ -9,7 +8,7 @@ final class SystemBlockView: NSView {
     private let monitor: SystemMonitor
     private let icon = NSImageView(frame: NSRect(x: 12, y: 10, width: 14, height: 15))
     private let title = NSTextField(labelWithString: "")
-    private let value = NSHostingView(rootView: SystemReading.metric(""))
+    private let value = SystemReadingView(frame: .zero)
     private let chart: NSView
     private let tip = ChartTooltipView(frame: .zero)
     private let hover = CALayer()
@@ -61,7 +60,6 @@ final class SystemBlockView: NSView {
         icon.contentTintColor = FanitoPalette.foregroundTertiary
         title.font = .fanito(ofSize: 11, weight: .semibold)
         title.textColor = FanitoPalette.foregroundTertiary
-        value.sizingOptions = [.intrinsicContentSize]
         [icon, title, value, chart].forEach { addSubview($0) }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited, .mouseMoved], owner: self))
         setAccessibilityElement(true)
@@ -262,9 +260,8 @@ final class SystemBlockView: NSView {
             title.setFrameOrigin(NSPoint(x: 30, y: 17.5 - title.frame.height / 2))
             setAccessibilityLabel(localizedTitle)
         }
-        if value.rootView != reading {
-            value.rootView = reading
-            value.setFrameSize(value.intrinsicContentSize)
+        if value.reading != reading {
+            value.show(reading)
             value.setFrameOrigin(NSPoint(x: bounds.width - 10 - value.frame.width, y: 17.5 - value.frame.height / 2))
             setAccessibilityValue(reading.description)
         }
@@ -273,7 +270,7 @@ final class SystemBlockView: NSView {
     }
 }
 
-private enum SystemReading: View, Equatable {
+private enum SystemReading: Equatable {
     case metric(String, warning: Bool = false)
     /// 占用率 · 频率；降频时频率换成提醒色
     case frequency(load: String, frequency: String, tint: NSColor?)
@@ -287,71 +284,90 @@ private enum SystemReading: View, Equatable {
         case let .network(download, upload): "↓ \(download)  ↑ \(upload)"
         }
     }
+}
 
-    var body: some View {
-        Group {
-            switch self {
-            case let .metric(text, warning):
-                metric(text, warning: warning)
-            case let .frequency(load, frequency, tint):
-                HStack(spacing: 0) {
-                    metric(load + " · ")
-                    metric(frequency, tint: tint)
-                }
-            case let .network(download, upload):
-                HStack(spacing: 6) {
-                    rate("arrow.down", download)
-                    rate("arrow.up", upload)
-                }
-            case let .power(text, plugged):
-                HStack(spacing: 2) {
-                    if plugged {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(Color(nsColor: FanitoPalette.foregroundTertiary))
-                    }
-                    metric(text)
-                }
+/// 标题行右侧的读数：一到两段滚动数字，网络和外接电源的段前带小图标
+private final class SystemReadingView: NSView {
+    private(set) var reading: SystemReading?
+    private let texts = [RollingText(), RollingText()]
+    private let icons = [NSImageView(), NSImageView()]
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        icons.forEach { $0.imageScaling = .scaleNone }
+        (texts + icons).forEach { addSubview($0) }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ reading: SystemReading) {
+        self.reading = reading
+        switch reading {
+        case let .metric(text, warning):
+            place([(nil, Self.metric(text, tint: warning ? FanitoPalette.red : nil))])
+        case let .frequency(load, frequency, tint):
+            place([(nil, Self.metric(load + " · ")), (nil, Self.metric(frequency, tint: tint))])
+        case let .network(download, upload):
+            place([(Self.down, Self.metric(download)), (Self.up, Self.metric(upload))], spacing: 6)
+        case let .power(text, plugged):
+            place([(plugged ? Self.bolt : nil, Self.metric(text))])
+        }
+    }
+
+    private struct Icon {
+        let image: NSImage?
+        let tint: NSColor
+        let gap: CGFloat
+
+        init(_ symbol: String, size: CGFloat, weight: NSFont.Weight, tint: NSColor, gap: CGFloat) {
+            image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: size, weight: weight))
+            self.tint = tint
+            self.gap = gap
+        }
+    }
+
+    private static let down = Icon("arrow.down", size: 9, weight: .bold, tint: FanitoPalette.foregroundSecondary, gap: 1)
+    private static let up = Icon("arrow.up", size: 9, weight: .bold, tint: FanitoPalette.foregroundSecondary, gap: 1)
+    private static let bolt = Icon("bolt.fill", size: 8, weight: .regular, tint: FanitoPalette.foregroundTertiary, gap: 2)
+
+    private func place(_ parts: [(icon: Icon?, text: NSAttributedString)], spacing: CGFloat = 0) {
+        for (view, part) in zip(texts, parts) { view.setText(part.text) }
+        let height = texts.prefix(parts.count).map(\.intrinsicContentSize.height).max() ?? 0
+        var x: CGFloat = 2
+        for index in texts.indices {
+            let text = texts[index], icon = icons[index]
+            text.isHidden = index >= parts.count
+            icon.isHidden = index >= parts.count || parts[index].icon == nil
+            guard index < parts.count else { continue }
+            if let part = parts[index].icon {
+                icon.image = part.image
+                icon.contentTintColor = part.tint
+                let size = icon.intrinsicContentSize
+                icon.frame = NSRect(x: x, y: (height - size.height).rounded(.toNearestOrEven) / 2, width: size.width, height: size.height)
+                x += size.width + part.gap
             }
+            let size = text.intrinsicContentSize
+            text.frame = NSRect(x: x, y: (height - size.height) / 2, width: size.width, height: size.height)
+            x += size.width + (index < parts.count - 1 ? spacing : 2)
         }
-        .fixedSize()
-        .padding(.horizontal, 2)
+        setFrameSize(NSSize(width: x, height: height))
     }
 
-    private func rate(_ symbol: String, _ text: String) -> some View {
-        HStack(spacing: 1) {
-            Image(systemName: symbol)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(Color(nsColor: FanitoPalette.foregroundSecondary))
-            metric(text)
-        }
-    }
-
-    private func metric(_ text: String, warning: Bool = false, tint: NSColor? = nil) -> some View {
+    /// 数字用等宽数字字体，单位和符号小一号、颜色浅一档；没有数字的读数整段按数字的样式
+    private static func metric(_ text: String, tint: NSColor? = nil) -> NSAttributedString {
         let numeric = text.contains(where: \.isNumber)
-        let accent = tint ?? (warning ? FanitoPalette.red : nil)
-        let primary = accent ?? FanitoPalette.foreground
-        let secondary = accent?.opacity(0.7) ?? FanitoPalette.foregroundSecondary
-        var styled = AttributedString()
-        var run = ""
-        var number = false
-        func flush() {
-            guard !run.isEmpty else { return }
-            let font = numeric ? NSFont.fanitoDigits(ofSize: 12, weight: .semibold) : .fanito(ofSize: 12, weight: .semibold)
-            var part = AttributedString(run)
-            part.font = Font(number ? font : NSFont.fanito(ofSize: 11))
-            part.foregroundColor = Color(nsColor: number ? primary : secondary)
-            styled += part
-            run = ""
-        }
+        let primary = tint ?? FanitoPalette.foreground
+        let secondary = tint?.opacity(0.7) ?? FanitoPalette.foregroundSecondary
+        let font = numeric ? NSFont.fanitoDigits(ofSize: 12, weight: .semibold) : .fanito(ofSize: 12, weight: .semibold)
+        let styled = NSMutableAttributedString()
         for character in text {
             let digit = !numeric || character.isNumber || character == "." || character == ","
-            if number != digit { flush() }
-            number = digit
-            run.append(character)
+            styled.append(NSAttributedString(string: String(character), attributes: [
+                .font: digit ? font : NSFont.fanito(ofSize: 11), .foregroundColor: digit ? primary : secondary
+            ]))
         }
-        flush()
-        return Text(styled).lineLimit(1).fanitoNumericTransition(text)
+        return styled
     }
 }
 

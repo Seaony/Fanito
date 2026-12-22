@@ -503,7 +503,7 @@ final class ProcessRowView: NSView {
     private let name = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
     private let swatch = CALayer()
-    private let value = NumericLabel(font: .fanitoDigits(ofSize: 12, weight: .semibold))
+    private let value = NumericLabel(font: .fanitoDigits(ofSize: 12, weight: .semibold), trailing: true)
     private lazy var quitButton = PanelButton(title: FanitoLocalization.string("Quit"), size: 11, radius: 6) { [weak self] in
         self?.onQuit?()
     }
@@ -555,7 +555,7 @@ final class ProcessRowView: NSView {
         self.quittable = quittable
         if changed { updateIcon(group) }
         let cores = group.perCorePercent / 100
-        value.setNumericText(Self.percentText(group.percent), fit: false)
+        value.setNumericText(Self.percentText(group.percent))
         value.toolTip = FanitoLocalization.format("About %@ cores · %d%% in Activity Monitor",
                                                   String(format: "%.1f", cores), Int(group.perCorePercent.rounded()))
         // 已知的系统进程给白话说明，其他系统进程给出完整路径，方便搜索。

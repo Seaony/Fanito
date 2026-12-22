@@ -151,7 +151,7 @@ private final class ThresholdCell: NSView {
     private let hint: String?
     private let initial: Double
     private let reading = SettingsLabel("", size: 11, color: FanitoSettingsTheme.secondaryText)
-    private let value = NumericLabel(font: .fanitoDigits(ofSize: 24, weight: .semibold), color: FanitoSettingsTheme.primaryText)
+    private let value = NumericLabel(font: .fanitoDigits(ofSize: 24, weight: .semibold), color: FanitoSettingsTheme.primaryText, trailing: true)
     private let stepper = FanitoStepper(size: NSSize(width: 28, height: 36))
     /// 当前显示单位下的阈值、上下限和每档步长
     private var displayed = 0.0
@@ -204,7 +204,7 @@ private final class ThresholdCell: NSView {
         let unit = temperatureUnit?.symbol ?? "%"
         let text = (AlertMonitor.digits(next, temperatureUnit: temperatureUnit) ?? "—") + unit
         if value.stringValue != text {
-            value.setNumericText(text, fit: false)
+            value.setNumericText(text)
             stepper.setAccessibilityValue(text)
         }
 
