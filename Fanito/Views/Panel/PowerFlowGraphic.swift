@@ -140,12 +140,15 @@ final class PowerFlowGraphic: NSView {
         let now = link.timestamp
         if let lastTick { pendingTime += min(0.05, now - lastTick) }
         lastTick = now
-        needsDisplay = true
+        // Metal 画面直接出帧。走 needsDisplay 会让整个窗口每帧都过一遍布局、重画和提交
+        if metal != nil { renderFrame() } else { needsDisplay = true }
     }
 
     override var wantsUpdateLayer: Bool { true }
 
-    override func updateLayer() {
+    override func updateLayer() { renderFrame() }
+
+    private func renderFrame() {
         guard active, let layer, !bounds.isEmpty else { return }
         let dt = pendingTime
         pendingTime = 0
