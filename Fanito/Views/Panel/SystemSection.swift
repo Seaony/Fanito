@@ -71,6 +71,9 @@ final class SystemSection: NSView, NSDraggingSource {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// 正在播放的电源黑洞；电源区块隐藏、正被拖动或开了「减弱动态效果」时为 nil
+    var blackHole: PowerFlowGraphic? { blocks[.power]?.blackHole }
+
     func refresh(active: Bool) {
         self.active = active
         if !active {

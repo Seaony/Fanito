@@ -29,6 +29,8 @@ final class PowerFlowGraphic: NSView {
     private var phases: [String: Double] = [:]
     private var tilt: Double?
     private var tiltVelocity = 0.0
+    /// 刚吞下一个应用时盘面亮一下，1 最亮，很快暗回去
+    private var flare = 0.0
     private var metal: CAMetalLayer?
     private var scene = PowerFlowFrame()
     private var projection: DiskProjection?
@@ -37,6 +39,10 @@ final class PowerFlowGraphic: NSView {
         didSet { if link == nil, oldValue != pointer { needsDisplay = true } }
     }
     var isAnimating: Bool { link != nil }
+    /// 黑洞中心（本视图坐标）
+    static let hole = CGPoint(x: center.x, y: center.y - frameInBlock.minY)
+
+    func flash() { flare = 1 }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -217,7 +223,9 @@ final class PowerFlowGraphic: NSView {
         // 内圈转一圈的时间跟整机功耗走，外圈按开普勒定律更慢
         let period = 2 * Double.pi * Self.inner * Self.scale / (Self.speed(s.system) * 0.55)
         spin += dt * 2 * .pi / period / Self.omega(Self.inner)
+        flare = flare < 0.01 ? 0 : flare * pow(0.06, dt)
         if style.dark { scene.halo(Self.center, 30, style.ink.opacity(0.06 + 0.1 * rs)) }
+        if flare > 0 { scene.halo(Self.center, 26, style.ink.opacity((style.dark ? 0.6 : 0.3) * flare)) }
 
         // 吸积流并入盘上物质运动方向一致的地方：适配器从左前方（那里向右走），电池从右后方（那里向左走）
         var inflows: [(end: CGPoint, rate: Double)] = []
@@ -276,7 +284,7 @@ final class PowerFlowGraphic: NSView {
         let shadow = CGRect(x: Self.center.x - radius, y: Self.center.y - radius, width: radius * 2, height: radius * 2)
         scene.blend(additive: false)
         scene.rect(shadow, radius: radius, color: style.dark ? SIMD4(0, 0, 0, 0.92) : SIMD4(12/255, 12/255, 16/255, 0.94))
-        scene.rect(shadow, radius: radius, border: 0.4, color: SIMD4(1, 1, 1, Float(0.45 + 0.4 * rs)))
+        scene.rect(shadow, radius: radius, border: 0.4 + 0.5 * flare, color: SIMD4(1, 1, 1, Float(min(1, 0.45 + 0.4 * rs + flare))))
         scene.blend(additive: style.dark)
         let levels = 6
         if projection?.ci != ci { projection = DiskProjection(ci: ci, si: si, lens: lens) }
@@ -284,6 +292,7 @@ final class PowerFlowGraphic: NSView {
         // 每段弧先取 3 个点（2 段）。被透镜拉长的弧（侧视时绕过阴影上下的那些）再按每段不超过 2 pt 加密，
         // 不然会折成多边形；2 pt 的弦在最内圈上只偏离真圆弧约 0.06 pt
         var points = [CGPoint](repeating: .zero, count: 13)
+        let glow = 1 + 1.6 * flare
         func addArc(_ seed: Seed, head: Double, span: Double, secondary: Bool, boost: Double) {
             func fill(_ segments: Int) -> Double {
                 var x = 0.0
@@ -301,7 +310,7 @@ final class PowerFlowGraphic: NSView {
                 segments = min(12, Int((length / 2).rounded(.up)))
                 x = fill(segments)
             }
-            let alpha = Self.clamp(seed.brightness * Self.beam(seed.radius, x, si) * boost, 0, 0.999)
+            let alpha = Self.clamp(seed.brightness * Self.beam(seed.radius, x, si) * boost * glow, 0, 0.999)
             let lit = hypot(points[segments].x - Self.center.x, points[segments].y - Self.center.y) < radius
             let level = Double(Int(alpha * Double(levels)))
             // 独立混合的拖尾比原先合并描边更亮，尤其是阴影前重叠的那一圈。

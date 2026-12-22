@@ -66,6 +66,11 @@ final class SystemBlockView: NSView {
         setAccessibilityRole(.group)
     }
 
+    var blackHole: PowerFlowGraphic? {
+        guard !isHidden, !ghost, let graphic = chart as? PowerFlowGraphic, graphic.isAnimating else { return nil }
+        return graphic
+    }
+
     required init?(coder: NSCoder) { fatalError() }
 
     override func hitTest(_ point: NSPoint) -> NSView? { !isHidden && frame.contains(point) ? self : nil }

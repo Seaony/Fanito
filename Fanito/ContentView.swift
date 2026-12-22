@@ -157,6 +157,7 @@ final class ContentView: NSView {
     private let temperature: TemperatureSection
     private let system: SystemSection
     private let processes: ProcessSection
+    private let falls = AppFallView(frame: .zero)
     private var subscriptions: Set<AnyCancellable> = []
     private var maxHeight: CGFloat = 0
     private var refreshPending = false
@@ -193,6 +194,7 @@ final class ContentView: NSView {
         NotificationCenter.default.addObserver(self, selector: #selector(chartResized),
                                                name: NSView.frameDidChangeNotification, object: temperature)
         processes.onUnreadChange = { [weak self] in self?.scheduleRefresh() }
+        processes.onAppQuit = { [weak self] icon, rect in self?.swallow(icon, from: rect) ?? false }
         processes.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(fansResized),
                                                name: NSView.frameDidChangeNotification, object: processes)
@@ -234,11 +236,23 @@ final class ContentView: NSView {
 
     func stop() {
         subscriptions.removeAll()
+        falls.removeFromSuperview()
         fans.refresh(active: false)
         temperature.refresh(active: false)
         system.refresh(active: false)
         processes.refresh(active: false)
         footer.refresh(active: false)
+    }
+
+    /// 把退出的应用扔进电源黑洞；黑洞没在播时返回 false，那一行照常等下次读数消失
+    private func swallow(_ icon: CGImage, from rect: CGRect) -> Bool {
+        guard let hole = system.blackHole else { return false }
+        falls.frame = document.bounds
+        document.addSubview(falls)
+        falls.drop(icon, from: falls.convert(rect, from: processes), into: falls.convert(PowerFlowGraphic.hole, from: hole)) {
+            [weak self] in self?.system.blackHole?.flash()
+        }
+        return true
     }
 
     private func scheduleRefresh() {

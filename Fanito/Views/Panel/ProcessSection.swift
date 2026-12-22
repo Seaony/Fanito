@@ -45,6 +45,12 @@ final class ProcessSection: NSView {
     private(set) var unread = false
     private var unreadCheck: Task<Void, Never>?
     var onUnreadChange: (() -> Void)?
+    /// 用户点了「退出」的应用真的退出了：图标和它的位置（本视图坐标）。返回 true 表示图标已经拿去播动画，那一行让出来
+    var onAppQuit: ((CGImage, CGRect) -> Bool)?
+    /// 点过「退出」、还在等它退出的应用路径
+    private var quitting: Set<String> = []
+    /// 刚退出的应用。退出前就开始的那次读数里还有它，跳过一次，免得那一行又冒出来
+    private var departed: Set<String> = []
     private var active = false
     private var language: AppLanguage?
     private var dataRevision = 0
@@ -105,6 +111,9 @@ final class ProcessSection: NSView {
 
         sampler.onUpdate = { [weak self] snapshot in
             guard let self, active else { return }
+            var snapshot = snapshot
+            snapshot.groups.removeAll { self.departed.contains($0.id) }
+            departed.removeAll()
             // 还没有排行时没有「退出」目标要保护，第一次读数直接显示。
             if data != nil, pointerInList || hoveredSegment != nil {
                 pending = snapshot
@@ -118,6 +127,8 @@ final class ProcessSection: NSView {
         }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(applicationTerminated),
+                                                          name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         updateColors()
         applyExpansion(animated: false)
     }
@@ -134,6 +145,8 @@ final class ProcessSection: NSView {
             unread = false
             data = nil
             pending = nil
+            quitting.removeAll()
+            departed.removeAll()
             dataRevision += 1
             rows.values.forEach { $0.removeFromSuperview() }
             rows.removeAll()
@@ -401,10 +414,27 @@ final class ProcessSection: NSView {
     /// 正常退出：有未保存内容的应用会先询问，不是强制结束。
     private func quit(_ group: AppCPUUsage) {
         guard let path = group.bundlePath else { return }
+        quitting.insert(path)
         for app in NSWorkspace.shared.runningApplications
         where app.activationPolicy == .regular && app.bundleURL?.standardizedFileURL.path == path {
             app.terminate()
         }
+    }
+
+    @objc private func applicationTerminated(_ notification: Notification) {
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard let path = app?.bundleURL?.standardizedFileURL.path else { return }
+        appDidQuit(path)
+    }
+
+    /// 应用真正退出后才走这里；弹出「是否保存」又被取消的不算
+    func appDidQuit(_ path: String) {
+        guard active, quitting.remove(path) != nil, !list.isHidden, let row = rows[path], let icon = row.iconImage,
+              onAppQuit?(icon, convert(row.iconRect, from: row)) == true else { return }
+        departed.insert(path)
+        pending?.groups.removeAll { $0.id == path }
+        // 下面的行先不往上补，指针还停在列表里时不会点到别的应用的「退出」
+        row.leave()
     }
 
     @objc private func toggle() {
@@ -564,8 +594,30 @@ final class ProcessRowView: NSView {
         value > 0 && value.rounded() < 1 ? "<1%" : PanelFormat.percent(value)
     }
 
+    var iconRect: NSRect { icon.frame }
+    var iconImage: CGImage? {
+        // 按 3 倍取图，拉长时不糊
+        var rect = NSRect(x: 0, y: 0, width: icon.frame.width * 3, height: icon.frame.height * 3)
+        return icon.image?.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+
+    /// 图标交给动画后，这一行的其余部分淡出；淡完藏起来，看不见的「退出」就点不到了
+    func leave() {
+        icon.isHidden = true
+        NSAnimationContext.animate(FanitoMotion.standard) { alphaValue = 0 } completion: { [weak self] in
+            // 淡出途中又有了新读数，说明这一行还要用
+            guard let self, icon.isHidden else { return }
+            isHidden = true
+        }
+    }
+
     func update(_ group: AppCPUUsage, shade: Double, quittable: Bool) {
         let changed = self.group?.id != group.id || self.group?.displayName != group.displayName
+        if icon.isHidden {
+            icon.isHidden = false
+            isHidden = false
+            alphaValue = 1
+        }
         self.group = group
         self.shade = shade
         self.quittable = quittable

@@ -174,6 +174,45 @@ final class ProcessUsageTests: XCTestCase {
         XCTAssertEqual(ProcessRowView.cachedIconCount, 0, "关闭面板后应清空应用图标缓存")
     }
 
+    func testQuitAppLeavesTheRankingOnlyAfterItReallyExits() throws {
+        // 排行展开状态只在内存里改，不写进用户的偏好
+        let saved = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain(saved.merging([PreferenceKey.processListExpanded: true]) { $1 },
+                                                forName: UserDefaults.argumentDomain)
+        let defaults = UserDefaults(suiteName: "com.seaony.FanitoTests.processQuit")!
+        let monitor = SystemMonitor(defaults: defaults, historyURL: nil)
+        defer {
+            monitor.stop()
+            defaults.removePersistentDomain(forName: "com.seaony.FanitoTests.processQuit")
+            UserDefaults.standard.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        }
+        // 用不存在的应用，点「退出」不会碰到真的在运行的
+        let app = "/Applications/Fanito Test Missing.app"
+        let reading = ProcessCPU.group([sample(1, 50, "\(app)/Contents/MacOS/Missing"), sample(2, 20, "/opt/tool")], cores: 8)
+        let sampler = ProcessUsageSampler { nil }
+        let section = ProcessSection(monitor: monitor, sampler: sampler)
+        var fallen = 0
+        section.onAppQuit = { _, _ in fallen += 1; return true }
+        section.refresh(active: true)
+        defer { section.refresh(active: false) }
+        sampler.onUpdate?(reading)
+        func rows(_ view: NSView) -> [ProcessRowView] {
+            view.subviews.flatMap { ($0 as? ProcessRowView).map { [$0] } ?? rows($0) }
+        }
+
+        section.appDidQuit(app)
+        XCTAssertEqual(fallen, 0, "不是从面板退出的应用不播")
+        try XCTUnwrap(rows(section).first { $0.group?.id == app }).onQuit?()
+        XCTAssertEqual(fallen, 0, "还没真的退出，可能正在问要不要保存")
+        section.appDidQuit(app)
+        XCTAssertEqual(fallen, 1)
+        sampler.onUpdate?(reading)
+        XCTAssertEqual(section.data?.groups.map(\.id), ["/opt/tool"], "退出前就开始的那次读数不能让它又冒出来")
+        sampler.onUpdate?(reading)
+        XCTAssertEqual(section.data?.groups.map(\.id), [app, "/opt/tool"], "重新打开后照常列出")
+        XCTAssertEqual(rows(section).filter { !$0.isHidden }.count, 2)
+    }
+
     private func sample(_ pid: Int32, _ percent: Double, _ path: String) -> ProcessCPU.Sample {
         ProcessCPU.Sample(pid: pid, percent: percent, path: path)
     }
