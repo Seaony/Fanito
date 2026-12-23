@@ -1531,6 +1531,29 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(controller.activeMode, .preset(.builtIn(.strong)))
     }
 
+    func testBoostTimeoutReportsTheUnreadableFan() async throws {
+        var now = ProcessInfo.processInfo.systemUptime
+        let controller = makeController(clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        let incomplete = [fan(0), fan(1, maximum: nil)]
+        controller.update(with: snapshot(fans: incomplete))
+        try controller.startBoost(minutes: 10)
+        controller.update(with: snapshot(fans: incomplete))
+        now += 11
+        controller.update(with: snapshot(fans: incomplete))
+        let reason = try XCTUnwrap(controller.lastError)
+        let waiting = Task { try await controller.waitUntilBoostTakesEffect() }
+        try await Task.sleep(for: .milliseconds(150))
+        now += FanController.boostStartTimeout
+        do {
+            try await waiting.value
+            XCTFail("风扇读不全时不能报成功")
+        } catch let problem as FanController.BoostProblem {
+            XCTAssertEqual(problem.message, reason)
+        }
+        XCTAssertEqual(controller.mode, .automatic)
+    }
+
     func testBoostReportsWhyItCannotStart() async throws {
         service.status = .notRegistered
         let controller = makeController()

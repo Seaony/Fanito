@@ -224,8 +224,10 @@ final class FanController: ObservableObject {
             if isControlling { return }
             try await Task.sleep(for: .milliseconds(100))
         }
+        // 回到自动会清掉错误，先记下原因再结束
+        let reason = lastError
         endBoost()
-        throw BoostProblem(message: lastError ?? FanitoLocalization.string("Fan control was not confirmed."))
+        throw BoostProblem(message: reason ?? FanitoLocalization.string("Fan control was not confirmed."))
     }
 
     /// 结束冲刺，回到原来的模式。
