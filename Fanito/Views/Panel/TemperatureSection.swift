@@ -1,7 +1,7 @@
 import AppKit
 
 /// 温度图的时间范围
-private enum TemperatureRange: TimeInterval, CaseIterable {
+enum TemperatureRange: TimeInterval, CaseIterable {
     case tenMinutes = 600
     case thirtyMinutes = 1800
     case oneHour = 3600
@@ -16,7 +16,7 @@ private enum TemperatureRange: TimeInterval, CaseIterable {
 }
 
 /// 四条温度线用同一种灰，靠深浅、粗细和虚线区分
-private enum TemperatureSeries: CaseIterable {
+enum TemperatureSeries: CaseIterable {
     case cpu, gpu, ssd, battery
 
     var title: String {
@@ -74,7 +74,7 @@ private enum TemperatureSeries: CaseIterable {
     }
 }
 
-private enum ThermalChart {
+enum ThermalChart {
     struct Data {
         let start: Date
         let window: TimeInterval
@@ -153,9 +153,17 @@ private enum ThermalChart {
 
         var hasBattery = false
         var peak: Double?
+        // SSD 约 5 分钟才读一次，两次之间和图例一样沿用上一次的读数，读取失败或太久没读到才断开
+        var drive: (celsius: Double, date: Date)?
 
         for sample in history {
             if sample.battery != nil { hasBattery = true }
+            if let v = sample.ssd, v.isFinite {
+                drive = (v, sample.date)
+            } else if let last = drive, sample.failed.contains("ssd")
+                        || sample.date.timeIntervalSince(last.date) > 2 * SystemSampler.driveHealthInterval {
+                drive = nil
+            }
             let offset = sample.date.timeIntervalSince(start)
             guard offset >= 0 else { continue }
 
@@ -171,7 +179,7 @@ private enum ThermalChart {
             busyGPU[lineIdx] = busier(busyGPU[lineIdx], sample.busyGPU)
             if let v = sample.cpu, v.isFinite { cpuSums[lineIdx] += v; cpuCounts[lineIdx] += 1 }
             if let v = sample.gpu, v.isFinite { gpuSums[lineIdx] += v; gpuCounts[lineIdx] += 1 }
-            if let v = sample.ssd, v.isFinite { ssdSums[lineIdx] += v; ssdCounts[lineIdx] += 1 }
+            if let v = drive?.celsius { ssdSums[lineIdx] += v; ssdCounts[lineIdx] += 1 }
             if let v = sample.battery, v.isFinite { batSums[lineIdx] += v; batCounts[lineIdx] += 1 }
 
             let fanIdx = min(columnCount - 1, max(0, Int(floor(epoch / fanSeconds) - firstColumn)))

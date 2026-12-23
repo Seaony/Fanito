@@ -869,6 +869,30 @@ final class SystemMonitorTests: XCTestCase {
         XCTAssertNil(monitor.thermalHistory.last?.ssd)
     }
 
+    func testSSDLineHoldsItsReadingBetweenSparseMeasurementsUntilFailure() throws {
+        // SSD 每 5 分钟读一次，其余各项每 5 秒一次，曾经只画得出零星几个点
+        func history(count: Int, readings: [Int: Double], failedAt: Int? = nil) -> [SystemMonitor.ThermalSample] {
+            (0..<count).map { index in
+                SystemMonitor.ThermalSample(date: Date(timeIntervalSince1970: 100_000 + Double(index) * 5), cpu: 50,
+                                            ssd: readings[index], fanRPM: [], failed: index == failedAt ? ["ssd"] : [])
+            }
+        }
+        func line(_ history: [SystemMonitor.ThermalSample], _ range: TemperatureRange) throws -> [Double?] {
+            let chart = ThermalChart.build(history: history, range: range, lineBinCount: 120, fanColumnCount: 48)
+            let values = try XCTUnwrap(chart.lines.first { $0.0 == .ssd }).1
+            return zip(chart.times, values).filter { $0.0 != nil }.map(\.1)
+        }
+        let steady = history(count: 720, readings: Dictionary(uniqueKeysWithValues: (0..<12).map { ($0 * 60, 30.0) }))
+        for range in TemperatureRange.allCases {
+            XCTAssertFalse(try line(steady, range).contains(nil), "\(range) 的 SSD 线应连续")
+        }
+        let failed = try line(history(count: 121, readings: [0: 30, 60: 31], failedAt: 90), .tenMinutes)
+        XCTAssertEqual(failed[89], 31)
+        XCTAssertTrue(failed[90...].allSatisfy { $0 == nil }, "读取失败后不能接着用旧读数")
+        let abandoned = try line(history(count: 240, readings: [0: 30]), .tenMinutes)
+        XCTAssertNil(try XCTUnwrap(abandoned.last), "太久没读到不能一直沿用")
+    }
+
     func testTimeSinceBootIncludesSleep() {
         var boot = timeval()
         var size = MemoryLayout<timeval>.size

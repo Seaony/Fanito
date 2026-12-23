@@ -79,7 +79,7 @@ actor SystemSampler {
     private var lastBatteryHealthSample: TimeInterval?
 
     private let peripheralInterval: TimeInterval = 5
-    private let driveHealthInterval: TimeInterval = 5 * 60
+    static let driveHealthInterval: TimeInterval = 5 * 60
 
     // 面板开着时额外读只在面板里显示的风扇模式、热压力和电池健康度。
     private var isPanelVisible = false
@@ -361,7 +361,7 @@ extension SystemSampler {
         guard !Task.isCancelled, stamp.epoch == epoch else { return snapshot }
 
         let driveInterval = control.needsLiveSSDTemperature ? FanThermalDemand.liveSSDInterval
-            : (forceSlowMetrics ? 15 : driveHealthInterval)
+            : (forceSlowMetrics ? 15 : Self.driveHealthInterval)
         let forceDrive = afterWake || (controlOnly && forceSlowMetrics && control.needsLiveSSDTemperature)
         let readDrive = demand.ssd && (!controlOnly || control.needsLiveSSDTemperature)
             && stamp.sampleID > (lastDriveRequest?.sampleID ?? 0)
