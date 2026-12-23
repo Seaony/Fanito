@@ -893,6 +893,30 @@ final class SystemMonitorTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(abandoned.last), "太久没读到不能一直沿用")
     }
 
+    func testTimedOutSampleShowsUnknownInsteadOfZeroInThePanel() async throws {
+        var first = sample(0)
+        first.power.isAvailable = true
+        first.power.batteryPercent = 62
+        first.power.isExternalPowerConnected = true
+        let blocked = Gate()
+        defer { blocked.open() }
+        monitor = SystemMonitor(samplingInterval: 5, sampler: ScriptedSampler([first], gates: [1: blocked]), defaults: defaults,
+                                historyURL: historyURL, alertMonitor: AlertMonitor(defaults: defaults) { _ in },
+                                sampleBudget: .milliseconds(100))
+        try await waitUntil { self.monitor.snapshot.date == first.date }
+        let blocks = [SystemBlockID.cpu, .memory, .network, .power].map { SystemBlockView(id: $0, monitor: monitor) }
+        func shown() -> [String?] {
+            blocks.map { block in
+                block.refresh(active: true)
+                return block.accessibilityValue() as? String
+            }
+        }
+        XCTAssertEqual(shown().last, "62%")
+        monitor.refresh()
+        try await waitUntil { self.monitor.snapshot.date != first.date }
+        XCTAssertEqual(shown(), ["—", "—", "↓ —  ↑ —", "62%"])
+    }
+
     func testTimeSinceBootIncludesSleep() {
         var boot = timeval()
         var size = MemoryLayout<timeval>.size

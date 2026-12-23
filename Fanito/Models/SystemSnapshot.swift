@@ -251,6 +251,8 @@ nonisolated struct FanUsage: Identifiable, Sendable {
 }
 
 nonisolated struct PowerUsage: Sendable {
+    /// 这次读到了电源信息。为假时 `batteryPercent` 为空是不知道，不是没有电池
+    var isAvailable = false
     var batteryPercent: Double?
     var isCharging = false
     var isExternalPowerConnected = false

@@ -18,6 +18,7 @@ final class SystemBlockView: NSView {
     private var previousSample: Date?
     private var language: AppLanguage?
     private var mouseStart: CGPoint?
+    private var power = PowerUsage()
     private var previousAppearance: NSAppearance?
     var ghost = false {
         didSet {
@@ -86,6 +87,8 @@ final class SystemBlockView: NSView {
         language = FanitoLocalization.currentLanguage
         previousAppearance = appearance
         reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // 没读到电源信息时沿用上一次的，不当成断电或没有电池
+        if monitor.snapshot.power.isAvailable { power = monitor.snapshot.power }
         if active {
             updateHeader()
             appearance.performAsCurrentDrawingAppearance {
@@ -109,9 +112,9 @@ final class SystemBlockView: NSView {
                              frequencies: snapshot.host.coreClusters.compactMapValues { clusters[$0] },
                              tint: snapshot.thermalPressure?.tint, cursor: cursor, tip: tip)
             } else if let memory = chart as? MemoryCellsGraphic {
-                memory.update(memory: snapshot.memory, cursor: cursor, tip: tip)
-            } else if let power = chart as? PowerFlowGraphic {
-                power.update(power: snapshot.power, cursor: cursor, active: active, tip: tip)
+                memory.update(memory: snapshot.memory, cursor: snapshot.memory.totalBytes > 0 ? cursor : nil, tip: tip)
+            } else if let graphic = chart as? PowerFlowGraphic {
+                graphic.update(power: power, cursor: cursor, active: active, tip: tip)
             } else if let history = chart.subviews.first as? HistorySparkline {
                 history.update(monitor: monitor, cursor: cursor, active: active, tip: tip)
             }
@@ -145,7 +148,7 @@ final class SystemBlockView: NSView {
         case .network, .storage, .gpu:
             return (chart.subviews.first as? HistorySparkline)?.index(at: point) ?? 0
         case .power:
-            let count: CGFloat = monitor.snapshot.power.batteryPercent == nil ? 2 : 3
+            let count: CGFloat = power.batteryPercent == nil ? 2 : 3
             return Int(point.x / chart.bounds.width * count)
         }
     }
@@ -217,8 +220,11 @@ final class SystemBlockView: NSView {
         case .cpu:
             name = "CPU"
             let load = PanelFormat.percent(snapshot.cpu.total)
+            if !snapshot.cpu.isAvailable {
+                reading = .metric("—")
+                help = "Total CPU time currently used across all cores."
             // 频率取最快那类核心（超级核或性能核）的平均
-            if let kind = Set(snapshot.host.coreKinds.values).min(),
+            } else if let kind = Set(snapshot.host.coreKinds.values).min(),
                let frequency = snapshot.cpuFrequency?.average(of: snapshot.host.clusters(of: kind)) {
                 reading = .frequency(load: load, frequency: PanelFormat.frequency(frequency.megahertz),
                                      tint: snapshot.thermalPressure?.tint)
@@ -232,7 +238,7 @@ final class SystemBlockView: NSView {
             let memory = snapshot.memory
             let used = PanelFormat.capacity(Int64(clamping: memory.usedBytes), style: .memory)
             let total = PanelFormat.capacity(Int64(clamping: memory.totalBytes), style: .memory)
-            reading = .metric("\(used) / \(total)", warning: memory.pressure == .warning || memory.pressure == .critical)
+            reading = .metric(memory.totalBytes > 0 ? "\(used) / \(total)" : "—", warning: memory.pressure == .warning || memory.pressure == .critical)
             help = "Used and total physical memory."
         case .gpu:
             name = "GPU"
@@ -240,8 +246,9 @@ final class SystemBlockView: NSView {
             help = "Current overall GPU utilization reported by macOS."
         case .network:
             name = "Network"
-            reading = .network(download: PanelFormat.rate(snapshot.network.downloadBytesPerSecond, showPerSecond: false),
-                               upload: PanelFormat.rate(snapshot.network.uploadBytesPerSecond, showPerSecond: false))
+            let network = snapshot.network
+            func rate(_ bytes: Double) -> String { network.isAvailable ? PanelFormat.rate(bytes, showPerSecond: false) : "—" }
+            reading = .network(download: rate(network.downloadBytesPerSecond), upload: rate(network.uploadBytesPerSecond))
             help = "Current network download and upload rates."
         case .storage:
             name = "Storage"
@@ -254,8 +261,9 @@ final class SystemBlockView: NSView {
             }
         case .power:
             name = "Power"
-            let charge = snapshot.power.batteryPercent.map(PanelFormat.percent) ?? FanitoLocalization.string("No Battery")
-            reading = .power(charge, plugged: snapshot.power.isExternalPowerConnected)
+            let charge = power.batteryPercent.map(PanelFormat.percent)
+                ?? (power.isAvailable ? FanitoLocalization.string("No Battery") : "—")
+            reading = .power(charge, plugged: power.isExternalPowerConnected)
             help = "Current battery charge level. “No Battery” is shown on desktop Macs."
         }
         let localizedTitle = FanitoLocalization.string(name)

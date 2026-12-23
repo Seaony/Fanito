@@ -229,7 +229,8 @@ final class ProcessSection: NSView {
                 appsLabel.sizeToFit()
             }
         }
-        totalValue.setNumericText(PanelFormat.percent(monitor.snapshot.cpu.total))
+        let cpu = monitor.snapshot.cpu
+        totalValue.setNumericText(cpu.isAvailable ? PanelFormat.percent(cpu.total) : "—")
         totalValue.setFrameOrigin(NSPoint(x: chevron.frame.minX - 4 - totalValue.frame.width + 2,
                                           y: 18 - totalValue.frame.height / 2))
         appsLabel.setFrameOrigin(NSPoint(x: totalValue.frame.minX - 2 - appsLabel.frame.width,

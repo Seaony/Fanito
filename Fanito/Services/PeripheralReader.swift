@@ -399,6 +399,7 @@ nonisolated final class PeripheralReader {
         if power.voltageVolts != nil {
             power.smcBatteryWatts = SensorLimits.plausiblePowerFlow(smcWatts("SBAP")).map { -$0 }
         }
+        power.isAvailable = true
         guard probes == nil else { return power }
         // 两个接口出错时都返回空，直接取值会闪退；这次没读到就沿用上一次的，不当成断电或没有电池
         if let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -407,7 +408,10 @@ nonisolated final class PeripheralReader {
                 IOPSGetPowerSourceDescription(snapshot, $0)?.takeUnretainedValue() as? [String: Any]
             }
         }
-        guard let descriptions = powerSources else { return power }
+        guard let descriptions = powerSources else {
+            power.isAvailable = false
+            return power
+        }
         // 没有内置电池的 Mac 一直接着电
         guard let battery = SystemSampler.internalBattery(in: descriptions) else {
             power.isExternalPowerConnected = true
