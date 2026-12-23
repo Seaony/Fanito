@@ -16,6 +16,11 @@ enum FanitoSystemInfo {
         return String(cString: bytes)
     }()
 
+    /// 距上次开机多久，含睡眠；`systemUptime` 睡眠时不走，合盖用的笔记本会少很多
+    nonisolated static var timeSinceBoot: TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
+    }
+
     nonisolated static func versionDescription(language: AppLanguage = FanitoLocalization.currentLanguage) -> String {
         String(
             format: FanitoLocalization.string("macOS %@ (%@)", language: language),

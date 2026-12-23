@@ -869,6 +869,14 @@ final class SystemMonitorTests: XCTestCase {
         XCTAssertNil(monitor.thermalHistory.last?.ssd)
     }
 
+    func testTimeSinceBootIncludesSleep() {
+        var boot = timeval()
+        var size = MemoryLayout<timeval>.size
+        XCTAssertEqual(sysctlbyname("kern.boottime", &boot, &size, nil, 0), 0)
+        // 开机后校过时，两个来源会差一点；没睡过的 Mac 上这条测不出旧问题
+        XCTAssertEqual(FanitoSystemInfo.timeSinceBoot, Date().timeIntervalSince1970 - Double(boot.tv_sec), accuracy: 60)
+    }
+
     func testUnobservedChipAndStaleDriveDoNotCreateSamplesOrPeaks() async throws {
         var cached = sample(5, cpu: 92)
         cached.didSampleChip = false

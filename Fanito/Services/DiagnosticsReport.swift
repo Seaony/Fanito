@@ -89,7 +89,7 @@ enum DiagnosticsReport {
             "Bundle ID: \(Bundle.main.bundleIdentifier ?? "?")",
             "macOS: \(FanitoSystemInfo.versionNumber) (\(FanitoSystemInfo.buildNumber))",
             "Generated: \(formatter.string(from: Date()))",
-            "System uptime: \(duration(ProcessInfo.processInfo.systemUptime))",
+            "System uptime: \(duration(FanitoSystemInfo.timeSinceBoot))",
             "App language: \(FanitoLocalization.currentLanguage.rawValue)",
             "Mounted volumes: \(SystemSampler.mountedVolumeCount())",
             "Previous exit: \(snapshot == nil ? standaloneExit() : AppLifecycleLog.previousExitDescription)",

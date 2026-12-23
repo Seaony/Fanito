@@ -86,7 +86,7 @@ final class PanelFooter: NSView {
     }
 
     private func updateUptime() {
-        let total = Int(ProcessInfo.processInfo.systemUptime)
+        let total = Int(FanitoSystemInfo.timeSinceBoot)
         let days = total / 86_400, hours = total % 86_400 / 3_600
         var parts: [(Int, String)] = []
         if days > 0 { parts.append((days, "d")) }
