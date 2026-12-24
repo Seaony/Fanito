@@ -187,8 +187,9 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, Sendable {
         }
         if state.sleeping { return state.receipt(request, for: session, rejection: .sleeping) }
         if state.phase == .recoveryRequired { return state.receipt(request, for: session, rejection: .recoveryRequired) }
-        if state.fault != nil && !(command == .acquire && request.explicit) {
-            return state.receipt(request, for: session, rejection: .protectionTriggered)
+        if let fault = state.fault,
+           !(command == .acquire && (request.explicit || ControlReceipt.isReadingLoss(fault))) {
+            return state.receipt(request, for: session, rejection: Self.rejection(for: fault))
         }
         if command == .acquire {
             guard state.phase == .released else { return state.receipt(request, for: session, rejection: .busy) }
@@ -246,7 +247,7 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, Sendable {
     }
 
     private static func rejection(for fault: String) -> ControlRejection {
-        fault.hasSuffix("Unavailable") ? .protectionUnavailable : .protectionTriggered
+        ControlReceipt.isReadingLoss(fault) ? .protectionUnavailable : .protectionTriggered
     }
 
     private func write(_ request: ControlRequest, _ session: FanSession, acquiring: Bool,
@@ -299,7 +300,7 @@ final class FanitoHelperService: NSObject, NSXPCListenerDelegate, Sendable {
                 rejection = Self.rejection(for: fault)
                 revoke(&state)
             } else if state.phase == .releasing {
-                if failure == nil { rejection = state.fault == nil ? .leaseExpired : .protectionTriggered }
+                if failure == nil { rejection = state.fault.map(Self.rejection) ?? .leaseExpired }
             } else if failure != nil {
                 finishRelease(&state, failed: rollbackFailed)
             } else if now() >= state.expires {

@@ -14,6 +14,7 @@ private final class AnonymousHelper: NSObject, NSXPCListenerDelegate, FanitoHelp
         var failRollback = false
         var releaseRejection: ControlRejection?
         var protectionTriggered = false
+        var protectionUnread = false
         var holdRelease = false
         var pendingRelease: (@Sendable () -> Void)?
         var legacyReleases = 0
@@ -84,6 +85,12 @@ private final class AnonymousHelper: NSObject, NSXPCListenerDelegate, FanitoHelp
                         phase: .released, rejection: .protectionTriggered, fault: "heavyPressure"
                     ))
                 }
+            }
+            if state.protectionUnread {
+                return try? JSONEncoder().encode(ControlReceipt(
+                    requestID: request.requestID, lease: state.lease, generation: 7,
+                    phase: .released, rejection: .protectionUnavailable, fault: "hotspotUnavailable"
+                ))
             }
             if verb == "acquire" || verb == "apply" { state.writes.append(request.targets) }
             let releasing = verb == "release"
@@ -209,6 +216,26 @@ final class HelperClientTests: XCTestCase {
             XCTAssertEqual(error.receipt?.rejection, .protectionTriggered)
         }
         let receipt = try await client.apply([0: 2200], sample: sample(3), explicit: true)
+        XCTAssertEqual(receipt.phase, .controlled)
+        XCTAssertEqual(helper.state.withLock { $0.verbs }, ["hello", "acquire", "renew", "acquire"])
+    }
+
+    /// 服务没读到保护读数而交还后，下一次写入就要重新申请控制，不能先白发一次 apply。
+    func testUnreadProtectionOnRenewReacquiresWithoutUserAction() async throws {
+        let helper = AnonymousHelper()
+        defer { helper.stop() }
+        let client = helper.client()
+        _ = try await client.verifySession()
+        _ = try await client.apply([0: 1900], sample: sample(1), explicit: true)
+        helper.state.withLock { $0.protectionUnread = true }
+        do {
+            _ = try await client.renew(sample: sample(2))
+            XCTFail("服务已交还，不能续租")
+        } catch let error as HelperClientError {
+            XCTAssertEqual(error.receipt?.rejection, .protectionUnavailable)
+        }
+        helper.state.withLock { $0.protectionUnread = false }
+        let receipt = try await client.apply([0: 2200], sample: sample(3), explicit: false)
         XCTAssertEqual(receipt.phase, .controlled)
         XCTAssertEqual(helper.state.withLock { $0.verbs }, ["hello", "acquire", "renew", "acquire"])
     }

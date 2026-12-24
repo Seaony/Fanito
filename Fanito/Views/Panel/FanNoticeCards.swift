@@ -3,6 +3,8 @@ import QuartzCore
 
 extension FanController {
     var controlWarning: String? {
+        // 睡醒后正在悄悄恢复原来的模式，途中的状态不打扰；交还失败、风扇真停在手动转速才说
+        if isResuming, errorKind != .handBack || !fans.contains(where: { $0.isManual == true }) { return nil }
         if let lastError { return lastError }
         switch phase {
         case .recoveryRequired:

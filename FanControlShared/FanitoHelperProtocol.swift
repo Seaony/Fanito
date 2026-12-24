@@ -62,4 +62,12 @@ nonisolated struct ControlReceipt: Codable, Equatable, Sendable {
     var sample: SampleStamp?
 
     var succeeded: Bool { rejection == nil && failure == nil && !rollbackFailed }
+
+    /// 没读到保护所需的读数，不等于查出了故障：风扇交还 macOS，读到后可以自动接着控制，不用用户重选。
+    static func isReadingLoss(_ fault: String) -> Bool { fault.hasSuffix("Unavailable") }
+
+    /// 真查出了故障，要用户确认后重新选模式。
+    var hasConfirmedFault: Bool {
+        rejection == .protectionTriggered || fault.map { !Self.isReadingLoss($0) } == true
+    }
 }

@@ -186,6 +186,65 @@ final class FanSessionTests: XCTestCase {
         XCTAssertEqual(try Peer.call(a.request(102, targets: rig.targets, explicit: true), a.proxy.acquire).phase, .controlled)
     }
 
+    /// 睡醒时有一枚热点没读到：这次先不接管，读到后同一会话自动就能接上，不用用户重选；真过热仍要用户重选。
+    func testUnreadHotspotAfterWakeOnlyDelaysTakingOver() throws {
+        let clock = VirtualClock()
+        let smc = FakeSMC.appleSilicon(clock: clock)
+        func set(_ celsius: Float) { smc.setKey("TC01", withUnsafeBytes(of: celsius) { Array($0) }, type: "flt ") }
+        set(45)
+        let pressure = OSAllocatedUnfairLock<Int?>(initialState: 0)
+        let now = OSAllocatedUnfairLock<TimeInterval>(initialState: 100)
+        let service = FanitoHelperService(
+            protection: FanProtection(pressure: { pressure.withLock { $0 } }, hotspotKeys: ["TC01"]),
+            makeDriver: { FanHardwareDriver(store: smc, clock: clock.driverClock, abort: $0) },
+            now: { now.withLock { $0 } }
+        )
+        let host = TestListener(service)
+        defer { withExtendedLifetime(host) {} }
+        let peer = try Peer(host)
+        let targets: [Int: Float] = [0: 2400, 1: 2800]
+        XCTAssertEqual(try Peer.call(peer.request(100, targets: targets), peer.proxy.acquire).phase, .controlled)
+        service.prepareForSleep()
+        service.systemDidWake()
+
+        func acquire(_ time: TimeInterval) throws -> ControlReceipt {
+            now.withLock { $0 = time }
+            let receipt = try Peer.call(peer.request(time, targets: targets), peer.proxy.acquire)
+            service.waitForHardware()
+            return receipt
+        }
+        let writes = smc.writes(to: "F0Tg").count
+        smc.removeKey("TC01")
+        XCTAssertEqual(try acquire(102).rejection, .protectionUnavailable)
+        set(45)
+        pressure.withLock { $0 = nil }
+        XCTAssertEqual(try acquire(104).rejection, .protectionUnavailable)
+        XCTAssertEqual(smc.writes(to: "F0Tg").count, writes, "没读全之前不能写风扇")
+        pressure.withLock { $0 = 0 }
+        XCTAssertEqual(try acquire(106).phase, .controlled)
+
+        // 接管中一直读不到：交还 macOS，续租说明原因，读到后也能自动接上
+        smc.removeKey("TC01")
+        for time in [107.0, 112, 118] {
+            now.withLock { $0 = time }
+            _ = try Peer.call(peer.request(time), peer.proxy.renew)
+            service.poll()
+            service.waitForHardware()
+            service.waitForHardware()
+        }
+        XCTAssertEqual(service.phase, .released)
+        XCTAssertEqual(try Peer.call(peer.request(118), peer.proxy.renew).rejection, .protectionUnavailable)
+        set(45)
+        XCTAssertEqual(try acquire(120).phase, .controlled)
+
+        service.prepareForSleep()
+        service.systemDidWake()
+        set(101)
+        XCTAssertEqual(try acquire(122).fault, "hotspot")
+        set(45)
+        XCTAssertEqual(try acquire(124).rejection, .protectionTriggered)
+    }
+
     func testUnconfirmedRollbackKeepsRetryingAndPreventsWrites() throws {
         let rig = Rig()
         let a = try Peer(rig.host)
@@ -445,8 +504,12 @@ extension FanSessionTests {
             XCTAssertEqual(service.phase, .released)
             gate.smc.setKey("TC01", withUnsafeBytes(of: Float(45)) { Array($0) }, type: "flt ")
             now.withLock { $0 += 1 }
+            // 过热要用户重选；只是没读到，读回来后可以自动接上
+            gate.smc.ignoresManualWrites = false
+            gate.proceed.signal()
             let restart = peer.request(now.withLock { $0 }, targets: targets)
-            XCTAssertEqual(try Peer.call(restart, peer.proxy.acquire).rejection, .protectionTriggered)
+            let again = try Peer.call(restart, peer.proxy.acquire)
+            XCTAssertEqual(again.rejection, lost ? nil : .protectionTriggered)
         }
     }
 }

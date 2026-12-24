@@ -257,7 +257,8 @@ final class FanControlSection: NSView {
     /// 区分用户选择的模式和硬件已确认的模式。交还、等待授权或写入失败时不误报。
     private func updateInfo(at top: CGFloat) -> CGFloat {
         let phase = controller.phase
-        let applying = phase == .applying || phase == .releasing
+        // 睡醒后悄悄恢复时会试几次，不来回闪「正在应用」
+        let applying = (phase == .applying && !controller.isResuming) || phase == .releasing
         var text = ""
         var trailing = ""
         var highlight: String?

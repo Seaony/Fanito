@@ -754,6 +754,206 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(helper.writes.last?[0], Float(Self.maximumRPM))
     }
 
+    /// 服务没读到保护所需的读数，拒绝接管或已把风扇交还 macOS。
+    private static var unreadProtection: HelperClientError {
+        HelperClientError(receipt: ControlReceipt(
+            requestID: UUID(), rejection: .protectionUnavailable, fault: "hotspotUnavailable"
+        ))
+    }
+
+    /// 合盖前是什么模式，开盖后就是什么模式：SMC 刚醒时读不全、拒绝写入、没回应，都不切自动、不弹提示，自己接着试到生效。
+    func testWakeKeepsModeSilentlyThroughTransientFailures() async throws {
+        let unconfirmed = HelperClientError(receipt: ControlReceipt(
+            requestID: UUID(), phase: .recoveryRequired, rollbackFailed: true
+        ))
+        let id = CoolingPresetID.builtIn(.strong)
+        let cases: [(String, [Error])] = [
+            ("温度读不全", Array(repeating: Self.unreadProtection, count: 6)),
+            ("写入失败", Array(repeating: FakeFailure.smc, count: 4)),
+            ("解锁被拒", Array(repeating: FakeFailure.lockout, count: 4)),
+            ("没有回应", [FakeFailure.timeout, FakeFailure.timeout]),
+            ("回滚没确认", [unconfirmed, unconfirmed]),
+        ]
+        for (name, failures) in cases {
+            helper = FakeHelper()
+            var now = 100.0
+            let controller = makeController(clock: { now })
+            try await waitUntil { controller.serviceState == .ready }
+            try await engage(controller, id)
+            let saved = defaults.string(forKey: FanPreferenceKey.lastMode)
+            controller.handlePowerEvent(.willSleep)
+            controller.handlePowerEvent(.didWake(.full))
+            for failure in failures { helper.queueWrites(failure) }
+
+            var steps = 0
+            while controller.activeMode != .preset(id), steps < 200 {
+                steps += 1
+                now += 2
+                controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+                for _ in 0..<5 {
+                    try await Task.sleep(for: .milliseconds(2))
+                    XCTAssertEqual(controller.mode, .preset(id), name)
+                    XCTAssertNil(controller.controlWarning, name)
+                }
+                guard controller.mode == .preset(id), controller.controlWarning == nil else { break }
+            }
+            XCTAssertEqual(controller.activeMode, .preset(id), name)
+            XCTAssertEqual(helper.writes.count, failures.count + 2, name)
+            XCTAssertEqual(defaults.string(forKey: FanPreferenceKey.lastMode), saved, name)
+        }
+    }
+
+    /// 真查出故障时照样停下并说明，不能被「睡醒后悄悄恢复」盖住。
+    func testWakeStillStopsForRealProtectionFault() async throws {
+        var now = 100.0
+        let controller = makeController(clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, .builtIn(.strong))
+        controller.handlePowerEvent(.willSleep)
+        controller.handlePowerEvent(.didWake(.full))
+        helper.queueWrites(HelperClientError(receipt: ControlReceipt(
+            requestID: UUID(), rejection: .protectionTriggered, fault: "hotspot"
+        )))
+        now += 2
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        try await waitUntil { controller.mode == .automatic }
+        XCTAssertNotNil(controller.controlWarning)
+        now += 60
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        await settle()
+        XCTAssertEqual(helper.writes.count, 2)
+    }
+
+    /// 唤醒后写到一半失败并回滚，App 手里还是回滚前「风扇在手动」的采样：服务已确认交还，不能凭旧采样弹提示。
+    func testStaleManualSampleDoesNotRevealWakeRetry() async throws {
+        var now = 100.0
+        let controller = makeController(clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, .builtIn(.strong))
+        controller.handlePowerEvent(.willSleep)
+        controller.handlePowerEvent(.didWake(.full))
+        await settle()
+        let gate = Gate()
+        defer { gate.open() }
+        helper.writeGate = gate
+        helper.queueWrites(FakeFailure.smc)
+        now += 2
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        try await waitUntil { helper.writes.count == 2 }
+        controller.update(with: snapshot(fans: [fan(0, manual: true), fan(1)]))
+        gate.open()
+        try await waitUntil { controller.phase == .requested }
+        XCTAssertNil(controller.controlWarning)
+        XCTAssertEqual(controller.mode, .preset(.builtIn(.strong)))
+    }
+
+    /// 唤醒后预设要的温度一直读不到，根本不会发起写入：醒着一小时后也要说出来，不能永远静默。
+    func testWakeWithoutTemperatureIsEventuallyReported() async throws {
+        var now = 100.0
+        let controller = makeController(clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, .builtIn(.strong))
+        controller.handlePowerEvent(.willSleep)
+        controller.handlePowerEvent(.didWake(.full))
+        await settle()
+        func step(_ seconds: TimeInterval) async throws {
+            now += seconds
+            var missing = snapshot(fans: [fan(0), fan(1)])
+            missing.thermalFrame?.cpu = nil
+            missing.thermalFrame?.gpu = nil
+            controller.update(with: missing)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        for _ in 0..<10 { try await step(60) }
+        XCTAssertNil(controller.controlWarning)
+        for _ in 0..<60 { try await step(60) }
+        XCTAssertEqual(controller.controlWarning, FanitoLocalization.string("No temperature reading is available for this curve."))
+    }
+
+    /// 手动模式因读不全暂时交还：倒计时跟着停，重新生效后接着走，不能在恢复途中到点切回自动。
+    func testManualCountdownPausesWhileProtectionReadingsAreMissing() async throws {
+        var now = 100.0
+        let controller = makeController(clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        controller.selectManual()
+        try await waitUntil { controller.isControlling }
+        XCTAssertEqual(controller.manualRemaining, 3600)
+        helper.queueRenewals(Self.unreadProtection)
+        helper.queueWrites(Self.unreadProtection)
+        now += 2
+        controller.update(with: snapshot(fans: [fan(0, manual: true), fan(1, manual: true)]))
+        try await waitUntil { !controller.isControlling }
+        XCTAssertNil(controller.manualRemaining)
+        for _ in 0..<10 where !controller.isControlling {
+            now += 10
+            controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(controller.activeMode, .manual)
+        XCTAssertEqual(controller.manualRemaining, 3598)
+    }
+
+    /// 睡醒时风扇已归另一个用户的 Fanito 管：不是还没恢复好，要照常说明。
+    func testWakeReportsFansOwnedByAnotherUser() async throws {
+        var now = 100.0
+        let controller = makeController(clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, .builtIn(.strong))
+        controller.handlePowerEvent(.willSleep)
+        controller.handlePowerEvent(.didWake(.full))
+        helper.queueWrites(HelperClientError(receipt: ControlReceipt(
+            requestID: UUID(), rejection: .ownedByAnotherSession
+        )))
+        now += 2
+        controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+        try await waitUntil { controller.mode == .automatic }
+        XCTAssertEqual(controller.controlWarning, FanitoLocalization.string("Another user's Fanito is controlling the fans."))
+    }
+
+    /// 醒着一小时还恢复不了就不是暂时的，要说出来。
+    func testWakeRecoveryThatNeverSucceedsIsEventuallyReported() async throws {
+        var now = 100.0
+        let controller = makeController(clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, .builtIn(.strong))
+        controller.handlePowerEvent(.willSleep)
+        controller.handlePowerEvent(.didWake(.full))
+        for _ in 0..<100 { helper.queueWrites(FakeFailure.lockout) }
+        var steps = 0
+        while controller.controlWarning == nil, steps < 200 {
+            steps += 1
+            now += 30
+            controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(controller.controlWarning)
+        XCTAssertGreaterThan(now - 100, 3_000, "太早打扰用户")
+    }
+
+    /// 运行中服务读不全而交还：模式留着，读到后自动重新接管，不用用户重选。
+    func testLosingProtectionReadingsWhileRunningResumesByItself() async throws {
+        let id = CoolingPresetID.builtIn(.strong)
+        var now = 100.0
+        let controller = makeController(clock: { now })
+        try await waitUntil { controller.serviceState == .ready }
+        try await engage(controller, id)
+        helper.queueRenewals(Self.unreadProtection)
+        helper.queueWrites(Self.unreadProtection)
+        now += 2
+        controller.update(with: snapshot(fans: [fan(0, manual: true), fan(1, manual: true)]))
+        try await waitUntil { !controller.isControlling }
+        for _ in 0..<10 where !controller.isControlling {
+            now += 2
+            controller.update(with: snapshot(fans: [fan(0), fan(1)]))
+            try await Task.sleep(for: .milliseconds(10))
+            XCTAssertEqual(controller.mode, .preset(id))
+            XCTAssertNil(controller.controlWarning)
+        }
+        XCTAssertEqual(controller.activeMode, .preset(id))
+        XCTAssertEqual(helper.explicitRequests, [true, false, false])
+    }
+
     func testMissingTemperatureUsesElapsedTimeAtFiveSecondIntervals() async throws {
         var now = ProcessInfo.processInfo.systemUptime
         let controller = makeController(clock: { now })

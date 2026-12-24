@@ -62,11 +62,11 @@ nonisolated struct HelperClientError: LocalizedError, Sendable {
             switch rejection {
             case .ownedByAnotherSession:
                 return FanitoLocalization.string("Another user's Fanito is controlling the fans.")
-            case .protectionTriggered, .protectionUnavailable:
+            case .protectionTriggered:
                 return FanitoLocalization.string("Fan protection stopped control. Check the fans and temperature before choosing a mode again.")
             case .recoveryRequired:
                 return FanitoLocalization.string("The fans may still be running at manual speeds.")
-            case .staleSample, .leaseExpired:
+            case .staleSample, .leaseExpired, .protectionUnavailable:
                 return FanitoLocalization.string("Fan control needs a fresh reading.")
             default:
                 return FanitoLocalization.format("The fan control service rejected the request (%@)", rejection.rawValue)
@@ -493,7 +493,8 @@ nonisolated final class FanHelperClient: FanHelperControlling {
                         // 睡眠时服务会独立交还。状态查询不能越过仍在途的交还。
                         if receipt.phase == .recoveryRequired || receipt.rollbackFailed {
                             session.ownership = .unconfirmed
-                        } else if (receipt.phase == .released && (!failed || receipt.rejection == .protectionTriggered))
+                        } else if (receipt.phase == .released && (!failed || receipt.rejection == .protectionTriggered
+                                                                      || receipt.rejection == .protectionUnavailable))
                                     || ((verb == .apply || verb == .acquire) && failed) {
                             session.ownership = .released
                         }
